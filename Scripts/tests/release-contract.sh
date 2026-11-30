@@ -39,7 +39,7 @@ for script in "$ROOT_DIR"/Scripts/package-*.sh; do
   fi
 done
 for file in "$VERIFY_APP" "$VERIFY_PKG" "$BUILD_PKG"; do
-  assert_contains "$file" 'com.imploselabs.ultravox'
+  assert_contains "$file" 'com.paretocybernetics.ultravox'
 done
 assert_contains "$ROOT_DIR/apps/desktop/src-tauri/Info.plist" 'UltraVox uses Screen &amp; System Audio Recording'
 assert_contains "$ROOT_DIR/apps/desktop/src-tauri/Info.plist" '<string>UltraVox</string>'
@@ -102,11 +102,16 @@ assert_contains "$PUBLISH_RELEASE" '--verify-tag --draft --latest=false'
 assert_contains "$PUBLISH_RELEASE" 'REVIEWED_SOURCE_COMMIT'
 assert_contains "$PUBLISH_RELEASE" 'verify_latest_bridge'
 assert_contains "$PUBLISH_RELEASE" 'Only v0.13.3 bridge activation may be latest=true'
-assert_contains "$ROOT_DIR/apps/desktop/src-tauri/src/lib.rs" 'bridge_guard::intercept'
-assert_contains "$ROOT_DIR/apps/desktop/src-tauri/src/bridge_guard.rs" 'Install final'
+# 0.13.8 runs as the former bridge identity, so the 0.13.3 bridge guard is gone.
+assert_not_contains "$ROOT_DIR/apps/desktop/src-tauri/src/lib.rs" 'bridge_guard'
+if [[ -e "$ROOT_DIR/apps/desktop/src-tauri/src/bridge_guard.rs" ]]; then
+  echo "release contract: bridge_guard.rs must stay removed" >&2
+  exit 1
+fi
+assert_contains "$ROOT_DIR/apps/desktop/src-tauri/src/legacy_migration.rs" 'const IDENTIFIER_PREFIX: &str = "com.paretocybernetics.";'
 assert_not_contains "$ROOT_DIR/README.md" '/releases/latest'
 # Download links name the exact release tag, never legacy latest.
-assert_contains "$ROOT_DIR/README.md" '/releases/tag/v0.13.7'
+assert_contains "$ROOT_DIR/README.md" '/releases/tag/v0.13.8'
 # README Privacy is a short summary (<= 6 non-empty lines) linking PRIVACY.md,
 # which carries the detail; docs/updates.md no longer claims a long README section.
 privacy_lines="$(awk '/^## Privacy$/{f=1;next} /^## /{f=0} f && NF' "$ROOT_DIR/README.md" | wc -l | tr -d ' ')"
@@ -128,7 +133,7 @@ assert_not_contains "$ROOT_DIR/docs/updates.md" 'intentionally keeps a longer'
 # Update contract v1 (docs/updates.md): daily anonymous opt-out check, opt-in install.
 assert_contains "$ROOT_DIR/docs/updates.md" '<!-- update-contract: v1 -->'
 assert_contains "$ROOT_DIR/README.md" '(docs/updates.md)'
-assert_contains "$ROOT_DIR/CHANGELOG.md" '## 0.13.7'
+assert_contains "$ROOT_DIR/CHANGELOG.md" '## 0.13.8'
 assert_contains "$ROOT_DIR/apps/desktop/src-tauri/src/update.rs" 'const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;'
 assert_contains "$ROOT_DIR/apps/desktop/src-tauri/src/update.rs" 'const CHECK_TIMEOUT: Duration = Duration::from_secs(4);'
 assert_contains "$ROOT_DIR/apps/desktop/src-tauri/src/update.rs" 'const CHECK_USER_AGENT: &str = "ultravox-update-check";'
@@ -197,9 +202,9 @@ const lock = fs.readFileSync(path.join(root, 'Cargo.lock'), 'utf8');
 for (const crate of ['ultravox', 'ultravox-core', 'ultravox-macos-bridge']) {
   if (!lock.includes(`name = "${crate}"\nversion = "${version}"`)) throw new Error(`lock version drift: ${crate}`);
 }
-if (tauri.productName !== 'UltraVox' || tauri.identifier !== 'com.imploselabs.ultravox') throw new Error('Tauri identity drift');
+if (tauri.productName !== 'UltraVox' || tauri.identifier !== 'com.paretocybernetics.ultravox') throw new Error('Tauri identity drift');
 if (!tauri.bundle?.copyright?.includes('Pareto Cybernetics')) throw new Error('public product branding must use Pareto Cybernetics');
-if (tauriDev.identifier !== 'com.imploselabs.ultravox.dev') throw new Error('Tauri development identity must stay isolated from production TCC grants');
+if (tauriDev.identifier !== 'com.paretocybernetics.ultravox.dev') throw new Error('Tauri development identity must stay isolated from production TCC grants');
 if (!packageJson.scripts['desktop:dev'].includes('tauri:dev') || !desktopJson.scripts['tauri:dev'].includes('tauri.dev.conf.json')) {
   throw new Error('development scripts must use the isolated Tauri identity');
 }

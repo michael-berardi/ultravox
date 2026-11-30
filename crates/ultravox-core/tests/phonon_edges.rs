@@ -16,7 +16,7 @@ fn models_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME").map(|h| {
-                PathBuf::from(h).join("Library/Application Support/com.imploselabs.ultravox/models")
+                PathBuf::from(h).join("Library/Application Support/com.paretocybernetics.ultravox/models")
             })
         })?;
     phonon::is_installed(&dir).then_some(dir)

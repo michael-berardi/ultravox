@@ -36,7 +36,7 @@ This skill is for the app the user runs on this machine.
 ## Step 1 — Locate the installation
 
 - Default data directory (macOS):
-  `~/Library/Application Support/com.imploselabs.ultravox/`
+  `~/Library/Application Support/com.paretocybernetics.ultravox/`
 - Honor `ULTRAVOX_DATA_DIR` if it is set.
 - Confirm both `settings.toml` and `recordings.sqlite` exist there.
 - If they are missing, ask the user for their data directory. Do not scan the

@@ -6,7 +6,7 @@ export DO_NOT_TRACK=1 HOMEBREW_NO_ANALYTICS=1
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PRODUCT_NAME="UltraVox"
-BUNDLE_ID="com.imploselabs.ultravox"
+BUNDLE_ID="com.paretocybernetics.ultravox"
 VERSION="${VERSION:-$(node -p "require('${ROOT_DIR}/apps/desktop/package.json').version")}"
 ARCH="${PACKAGE_ARCH:-$(uname -m)}"
 OUTPUT_DIR="${OUTPUT_DIR:-${ROOT_DIR}/release}"

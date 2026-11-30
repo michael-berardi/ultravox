@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.13.8 (2026-11-30)
+
+### Identity
+- UltraVox now uses the bundle identifier `com.paretocybernetics.ultravox` (development builds: `com.paretocybernetics.ultravox.dev`). On first launch it moves your settings, history, models, recordings and preferences from the identifier earlier versions used, rewrites the paths stored inside them, and never overwrites anything that already exists in the new location.
+- macOS ties permissions to the identifier, so it asks for each permission again after the move; the permission panel explains why.
+- Earlier versions cannot install 0.13.8 through their built-in updater. Download it once from the release page; later updates work in the app again.
+- The startup guard of the temporary 0.13.3 identity bridge is removed: it would otherwise stop the new identity from opening.
+
 ## 0.13.7 (2026-11-27)
 
 ### Privacy

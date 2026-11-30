@@ -32,7 +32,7 @@ The last row shows the installed version on the left and **Check Now** on the ri
 
 - **What is sent:** one HTTPS `GET https://api.github.com/repos/michael-berardi/ultravox/releases?per_page=100` with the fixed User-Agent `ultravox-update-check`. No app version, account, install ID, machine data or usage is sent. GitHub sees your IP address, as with any HTTPS request.
 - **Why the list, not `/releases/latest`:** the public latest pointer is deliberately pinned to v0.13.3, the temporary identity bridge for older updaters, so it is not a download target for current users. The app reads the release list instead and selects a stable release that is newer than the installed version and carries this platform's asset and `.sha256` manifest.
-- **How often:** at most once per 24 hours per user account. The time of the last check, the update it found and the cause of any failure are kept in `update-check.json` in the platform cache directory (`~/Library/Caches/com.imploselabs.ultravox/` on macOS). The file is written atomically with mode 0600. With `ULTRAVOX_DATA_DIR` set, the file lives in that directory instead.
+- **How often:** at most once per 24 hours per user account. The time of the last check, the update it found and the cause of any failure are kept in `update-check.json` in the platform cache directory (`~/Library/Caches/com.paretocybernetics.ultravox/` on macOS). The file is written atomically with mode 0600. With `ULTRAVOX_DATA_DIR` set, the file lives in that directory instead.
 - **Never in the way:** the check runs in the background after the window opens, with a 4-second timeout. A failure is recorded with its cause and shown in Settings → Updates. It is not shown as a popup, and the app does not retry it in a loop. The next attempt comes after the 24-hour interval or when you click **Check Now**.
 - **Which releases count:** only published, stable `x.y.z` releases that are strictly newer than the running version and carry this platform's asset and its `.sha256` manifest. Drafts, prereleases and unparseable tags are ignored.
 
@@ -61,7 +61,7 @@ Download requests to `github.com` send the User-Agent `ultravox-updater/<version
 
 ## Files
 
-- `update-check.json` in the platform cache directory (`~/Library/Caches/com.imploselabs.ultravox/` on macOS; inside `ULTRAVOX_DATA_DIR` when set): the time of the last check, the update it found and the cause of a failure. Mode 0600, written atomically.
+- `update-check.json` in the platform cache directory (`~/Library/Caches/com.paretocybernetics.ultravox/` on macOS; inside `ULTRAVOX_DATA_DIR` when set): the time of the last check, the update it found and the cause of a failure. Mode 0600, written atomically.
 - `update-preferences.json` in the app data directory: the two switches, a skipped version, and which version the notice last showed and when. Written when you change a switch, skip a version, or the notice shows.
 - No update log is written. Deleting both files resets the update state; see [PRIVACY.md](../PRIVACY.md) for the full list of local files.
 

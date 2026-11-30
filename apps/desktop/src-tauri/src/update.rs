@@ -63,13 +63,13 @@ const UPDATE_SERVICE_ORIGIN: &str = "https://software.paretocybernetics.com";
 #[cfg(feature = "ultravox-pro")]
 const UPDATE_SERVICE_PATH_PREFIX: &str = "/api/v1/ultravox/download/";
 const PAYLOAD_NAME: &str = "UltraVox-macos-arm64";
-const EXPECTED_BUNDLE_ID: &str = "com.imploselabs.ultravox";
-/// Temporary Pareto-ID releases (including the recovery bridge) are migrated
-/// back; the original identity is permanent and preserves its existing grants.
+const EXPECTED_BUNDLE_ID: &str = "com.paretocybernetics.ultravox";
+/// Identifier UltraVox used before 0.13.8 (0.12.x and 0.13.4–0.13.7). Only used
+/// to recognize old edition bundles for cleanup; updates never accept it.
 #[cfg(target_os = "macos")]
-const LEGACY_BUNDLE_ID: &str = "com.paretocybernetics.ultravox";
+const LEGACY_BUNDLE_ID: &str = "com.imploselabs.ultravox"; // pareto-legacy: pre-0.13.8 identity
 
-/// After recovery, only the permanent original production identity qualifies.
+/// Only the production identity qualifies; development builds never do.
 fn accepted_bundle_id(identifier: &str) -> bool {
     identifier == EXPECTED_BUNDLE_ID
 }
@@ -662,8 +662,8 @@ async fn public_check_from(url: &str, current_version: &str) -> Result<Option<Up
     public_update_info(&metadata, current_version)
 }
 
-/// New stable feed deliberately ignores legacy GitHub "latest". Only final
-/// original-ID releases (>=0.13.4) with this platform's immutable assets qualify.
+/// New stable feed deliberately ignores legacy GitHub "latest". Only releases
+/// from 0.13.4 on (never the 0.13.3 bridge) with this platform's immutable assets qualify.
 fn select_public_release(metadata: &serde_json::Value) -> Result<Option<&serde_json::Value>, String> {
     let releases = metadata.as_array()
         .ok_or_else(|| "Stable update feed must be a release list.".to_string())?;
@@ -1109,7 +1109,7 @@ verify_identity() {
   /usr/bin/codesign --verify --deep --strict "$1" >/dev/null 2>&1 || return 1
   details="$(/usr/bin/codesign -dv --verbose=4 "$1" 2>&1)" || return 1
   bundle_id=""
-  for candidate in com.imploselabs.ultravox; do
+  for candidate in com.paretocybernetics.ultravox; do
     if printf '%s\n' "$details" | /usr/bin/grep -Fxq "Identifier=${candidate}"; then bundle_id="$candidate"; fi
   done
   [ -n "$bundle_id" ] || return 1
@@ -1369,19 +1369,6 @@ async fn install_macos(app: AppHandle, info: &UpdateInfo) -> Result<(), String> 
     schedule_macos(Some(&app), info, None).await?;
     app.exit(0);
     Ok(())
-}
-
-/// Original-only bootstrap: no AppState, preferences, Pro credentials or
-/// permission APIs. Explicit consent is obtained by the pre-Builder guard.
-#[cfg(target_os = "macos")]
-pub(crate) async fn bootstrap_original_update() -> Result<(), String> {
-    ensure_recovery_process_is_alone()?;
-    let info = public_check(env!("CARGO_PKG_VERSION")).await?
-        .ok_or_else(|| "No stable final update is available; manually install v0.13.4.".to_string())?;
-    if Version::parse(&info.latest_version).map_or(true, |v| v < Version(0, 13, 4)) {
-        return Err("Recovery requires final version 0.13.4 or newer.".into());
-    }
-    schedule_macos(None, &info, Some("com.imploselabs.ultravox")).await
 }
 
 /// The bootstrap owns no sessions, but a separate app copy might. Never replace
@@ -1974,16 +1961,16 @@ mod tests {
 
     #[test]
     fn signature_validation_requires_stable_identity() {
-        let details = "Identifier=com.imploselabs.ultravox\nAuthority=Developer ID Application: Michael Berardi (T63VT9UAY2)\nTeamIdentifier=T63VT9UAY2\n";
-        let requirement = "designated => identifier \"com.imploselabs.ultravox\" and anchor apple generic and certificate leaf[subject.OU] = \"T63VT9UAY2\"";
+        let details = "Identifier=com.paretocybernetics.ultravox\nAuthority=Developer ID Application: Michael Berardi (T63VT9UAY2)\nTeamIdentifier=T63VT9UAY2\n";
+        let requirement = "designated => identifier \"com.paretocybernetics.ultravox\" and anchor apple generic and certificate leaf[subject.OU] = \"T63VT9UAY2\"";
         assert!(validate_signature(details, requirement).is_ok());
-        let codesign_requirement = "designated => identifier \"com.imploselabs.ultravox\" and anchor apple generic and certificate leaf[subject.OU] = T63VT9UAY2";
+        let codesign_requirement = "designated => identifier \"com.paretocybernetics.ultravox\" and anchor apple generic and certificate leaf[subject.OU] = T63VT9UAY2";
         assert!(validate_signature(details, codesign_requirement).is_ok());
         assert!(validate_signature(
             details,
             &codesign_requirement.replace(
-                "identifier \"com.imploselabs.ultravox\"",
-                "identifier \"com.imploselabs.ultravox.attacker\""
+                "identifier \"com.paretocybernetics.ultravox\"",
+                "identifier \"com.paretocybernetics.ultravox.attacker\""
             )
         )
         .is_err());
@@ -1997,25 +1984,34 @@ mod tests {
         );
         assert!(validate_signature(
             details,
-            "designated => identifier \"com.imploselabs.ultravox\""
+            "designated => identifier \"com.paretocybernetics.ultravox\""
         )
         .is_err());
     }
 
     #[test]
-    fn signature_validation_rejects_temporary_identity_after_recovery() {
+    fn signature_validation_rejects_every_other_identity() {
         let details = "Identifier=com.paretocybernetics.ultravox\nAuthority=Developer ID Application: Michael Berardi (T63VT9UAY2)\nTeamIdentifier=T63VT9UAY2\n";
         let requirement = "designated => identifier \"com.paretocybernetics.ultravox\" and anchor apple generic and certificate leaf[subject.OU] = T63VT9UAY2";
-        assert!(validate_signature(details, requirement).is_err());
+        assert!(validate_signature(details, requirement).is_ok());
+        // Neither the identity used before 0.13.8 nor the development build qualifies.
+        #[cfg(target_os = "macos")]
+        for retired in [LEGACY_BUNDLE_ID, "com.paretocybernetics.ultravox.dev"] {
+            assert!(validate_signature(
+                &details.replace("com.paretocybernetics.ultravox", retired),
+                &requirement.replace("com.paretocybernetics.ultravox", retired)
+            )
+            .is_err());
+        }
         // The requirement must name the identifier the signature carries.
         assert!(validate_signature(
             details,
-            &requirement.replace("com.paretocybernetics.ultravox", "com.imploselabs.attacker")
+            &requirement.replace("com.paretocybernetics.ultravox", "com.example.attacker")
         )
         .is_err());
         assert!(validate_signature(
-            &details.replace("com.paretocybernetics.ultravox", "com.imploselabs.other"),
-            &requirement.replace("com.paretocybernetics.ultravox", "com.imploselabs.other")
+            &details.replace("com.paretocybernetics.ultravox", "com.example.other"),
+            &requirement.replace("com.paretocybernetics.ultravox", "com.example.other")
         )
         .is_err());
         assert!(
@@ -2024,8 +2020,8 @@ mod tests {
     }
 
     #[test]
-    fn install_helper_accepts_only_the_original_final_identity() {
-        assert!(INSTALL_HELPER.contains("for candidate in com.imploselabs.ultravox; do"));
+    fn install_helper_accepts_only_the_production_identity() {
+        assert!(INSTALL_HELPER.contains("for candidate in com.paretocybernetics.ultravox; do"));
         assert!(INSTALL_HELPER.contains(r#"designated => identifier \"${bundle_id}\""#));
     }
 

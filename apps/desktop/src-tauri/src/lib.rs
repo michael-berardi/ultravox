@@ -13,8 +13,6 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::Emitter;
 use tauri::{AppHandle, Manager, Wry};
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-mod bridge_guard;
 mod commands;
 mod events;
 #[cfg_attr(feature = "mirror-debug", allow(dead_code))]
@@ -424,10 +422,6 @@ fn setup_hotkey(app: &AppHandle) {
 pub fn run() {
     #[allow(unused_mut)]
     let mut context = tauri::generate_context!();
-    #[cfg(all(target_os = "macos", not(feature = "mirror-debug")))]
-    if bridge_guard::intercept(&context.config().identifier) {
-        return;
-    }
     #[cfg(feature = "mirror-debug")]
     hot_assets::install_assets(&mut context);
     let builder = tauri::Builder::default();

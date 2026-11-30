@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "UltraVox",
-  "identifier": "com.imploselabs.ultravox",
-  "version": "0.13.7",
+  "identifier": "com.paretocybernetics.ultravox",
+  "version": "0.13.8",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "beforeBuildCommand": "pnpm build",

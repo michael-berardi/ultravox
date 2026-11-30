@@ -1,13 +1,15 @@
-//! One-time move of per-user state back from the identifier UltraVox 0.13.0
-//! and 0.13.1 shipped under (com.paretocybernetics.ultravox).
+//! One-time move of per-user state forward from the identifier UltraVox used
+//! before 0.13.8 (0.12.x and 0.13.4-0.13.7) to com.paretocybernetics.ultravox.
 //!
 //! Tauri derives the app data directory from the bundle identifier and macOS
-//! keys the preferences domain, the privacy (TCC) grants and keychain access
-//! to it. Changing it made macOS ask for every permission again, so UltraVox
-//! keeps com.imploselabs.ultravox for good and only its name is Pareto
-//! Cybernetics. `run` executes before any store opens: it moves the 0.13.0/0.13.1
-//! data directory back, rewrites the absolute paths stored inside it, imports
-//! that preferences domain and logs every step.
+//! keys the preferences domain and the privacy (TCC) grants to it, so without
+//! this step an installed user's settings, history, models and recordings
+//! would silently vanish. `run` executes before any store opens: it moves the
+//! previous data directory (merging without overwriting when both exist),
+//! rewrites the absolute paths stored inside it, imports the previous
+//! preferences domain, logs every step, and leaves a notice file so the
+//! permission panel can explain why macOS asks for access again (TCC grants
+//! cannot be migrated).
 
 use std::fs;
 use std::io::{self, ErrorKind};
@@ -17,15 +19,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
-// Identifier prefix UltraVox 0.13.0 and 0.13.1 shipped under.
-const LEGACY_IDENTIFIER_PREFIX: &str = "com.paretocybernetics.";
-const IDENTIFIER_PREFIX: &str = "com.imploselabs.";
+// Identifier prefix UltraVox ships under from 0.13.8 on.
+const IDENTIFIER_PREFIX: &str = "com.paretocybernetics.";
+// Identifier prefix of 0.12.x and 0.13.4-0.13.7, whose data moves forward.
+const LEGACY_IDENTIFIER_PREFIX: &str = "com.imploselabs."; // pareto-legacy: pre-0.13.8 identity
 const NOTICE_FILE: &str = "legacy-migration-v1.json";
 /// Metadata files larger than this are not scanned for stale absolute paths.
 const MAX_REBASED_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_SCAN_DEPTH: usize = 3;
 /// Bulk user data that holds no path metadata.
 const BULK_DIRS: &[&str] = &["models", "recordings"];
+const PERMISSION_NOTICE: &str = "UltraVox has a new app identity. Your settings, recordings and models carried over; macOS needs each permission granted again.";
 
 /// What the migration did, persisted in the data directory.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -459,10 +463,12 @@ fn migrate_preferences(legacy: &str, current: &str) -> Result<Option<String>, St
     }))
 }
 
-/// Explanation for the permission panel. Always `None`: the identifier never
-/// changes again, so existing macOS permissions stay granted.
-pub(crate) fn permission_notice(_data_dir: &Path) -> Option<String> {
-    None
+/// Explanation for the permission panel when this install was migrated; `None`
+/// for fresh installs.
+pub(crate) fn permission_notice(data_dir: &Path) -> Option<String> {
+    read_notice(&data_dir.join(NOTICE_FILE))
+        .filter(|notice| !notice.actions.is_empty())
+        .map(|_| PERMISSION_NOTICE.to_string())
 }
 
 #[cfg(test)]
@@ -477,17 +483,78 @@ mod tests {
     #[test]
     fn legacy_identifier_swaps_only_the_brand_prefix() {
         assert_eq!(
-            legacy_identifier("com.imploselabs.ultravox").as_deref(),
-            Some("com.paretocybernetics.ultravox")
+            legacy_identifier("com.paretocybernetics.ultravox").as_deref(),
+            Some("com.imploselabs.ultravox") // pareto-legacy
         );
         assert_eq!(
-            legacy_identifier("com.imploselabs.ultravox.dev").as_deref(),
-            Some("com.paretocybernetics.ultravox.dev")
+            legacy_identifier("com.paretocybernetics.ultravox.dev").as_deref(),
+            Some("com.imploselabs.ultravox.dev") // pareto-legacy
         );
-        // The Pareto bridge must not move data back before the final original-ID build.
-        assert_eq!(legacy_identifier("com.paretocybernetics.ultravox"), None);
+        // Data only ever moves forward, never back to the retired identifier.
+        assert_eq!(legacy_identifier("com.imploselabs.ultravox"), None); // pareto-legacy
         assert_eq!(legacy_identifier("com.libertydesignstudio.ultraterm"), None);
-        assert!(permission_notice(Path::new("unused")).is_none());
+    }
+
+    /// The exact 0.13.7 -> 0.13.8 upgrade: everything in the previous
+    /// directory arrives in the new one, with stored paths rewritten.
+    #[test]
+    fn moves_pre_0_13_8_data_forward_without_losing_anything() {
+        let root = tempfile::tempdir().unwrap();
+        let current = root.path().join("com.paretocybernetics.ultravox");
+        let legacy_id = legacy_identifier("com.paretocybernetics.ultravox").unwrap();
+        let legacy = root.path().join(&legacy_id);
+        write(
+            &legacy.join("settings.toml"),
+            &format!("models_directory = \"{}\"\nautomatic = false\n", legacy.join("models").display()),
+        );
+        write(&legacy.join("models/ggml-base.bin"), "weights");
+        write(&legacy.join("recordings/2026-11-01.wav"), "audio");
+        let id = uuid::Uuid::new_v4();
+        let mut history = ultravox_core::RecordingHistory::new(legacy.clone()).unwrap();
+        history
+            .insert(&ultravox_core::RecordingRow {
+                id,
+                timestamp: chrono::Utc::now(),
+                file_name: "2026-11-01.wav".to_string(),
+                title: "Fixture".to_string(),
+                preview: "hello".to_string(),
+                transcription: "hello".to_string(),
+                language: "en".to_string(),
+                duration_seconds: 1.0,
+                status: ultravox_core::RecordingStatus::Completed,
+                progress: 1.0,
+                source_file_url: Some(legacy.join("recordings/2026-11-01.wav").display().to_string()),
+            })
+            .unwrap();
+        drop(history);
+        // Tauri may already have created an empty directory for the new identity.
+        fs::create_dir_all(&current).unwrap();
+        assert!(permission_notice(&current).is_none(), "fresh installs see no notice");
+
+        let mut actions = Vec::new();
+        migrate_data_dir(&current, &legacy_id, &mut actions);
+
+        assert!(!legacy.exists(), "the previous directory is moved, not copied");
+        assert_eq!(fs::read_to_string(current.join("models/ggml-base.bin")).unwrap(), "weights");
+        assert_eq!(fs::read_to_string(current.join("recordings/2026-11-01.wav")).unwrap(), "audio");
+        let settings = fs::read_to_string(current.join("settings.toml")).unwrap();
+        assert!(settings.contains(&current.join("models").display().to_string()), "{settings}");
+        assert!(settings.contains("automatic = false"));
+        assert!(!settings.contains(&legacy_id));
+        let history = ultravox_core::RecordingHistory::new(current.clone()).unwrap();
+        assert_eq!(
+            history.get(id).unwrap().unwrap().source_file_url.as_deref(),
+            Some(current.join("recordings/2026-11-01.wav").display().to_string().as_str())
+        );
+        assert_eq!(actions.len(), 2, "{actions:?}");
+        record_actions(&current, actions);
+        assert!(read_notice(&current.join(NOTICE_FILE)).unwrap().rebase_from.is_none());
+        assert!(permission_notice(&current).unwrap().contains("granted again"));
+
+        // A second launch finds nothing to do.
+        let mut again = Vec::new();
+        migrate_data_dir(&current, &legacy_id, &mut again);
+        assert!(again.is_empty(), "{again:?}");
     }
 
     #[test]
@@ -585,9 +652,12 @@ mod tests {
     }
 
     #[test]
-    fn permission_notice_never_asks_to_grant_again() {
+    fn permission_notice_appears_only_for_migrated_installs() {
         let root = tempfile::tempdir().unwrap();
-        record_actions(root.path(), vec!["moved the data directory".to_string()]);
         assert!(permission_notice(root.path()).is_none());
+        record_actions(root.path(), vec!["moved the data directory".to_string()]);
+        assert!(permission_notice(root.path())
+            .unwrap()
+            .contains("granted again"));
     }
 }
