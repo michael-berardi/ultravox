@@ -8,7 +8,7 @@ UltraVox turns speech into text on your own computer. Dictate into other apps, o
   <img src="docs/recorder.png" alt="The UltraVox recording panel" width="360">
 </p>
 
-You download a speech model once. After that, transcription works without an internet connection.
+Use it for the things you would not send to someone else's server: a private message, notes about a client, an idea that is not ready. You download a speech model once. After that, transcription works without an internet connection.
 
 ## Install
 
