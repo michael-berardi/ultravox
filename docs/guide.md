@@ -1,0 +1,125 @@
+# UltraVox guide
+
+The details behind the [README](../README.md).
+
+## The core is free; Pro is optional
+
+The UltraVox core is complete, free, and MIT-licensed: transcription, dictation, history, the manual custom dictionary, themes' free set, UltraTerm voice handoff, and the update checker. You never pay for the core.
+
+An optional **UltraVox Pro license** unlocks the Pro features in the official build. Buying one supports signing, notarization, cross-platform packaging, maintenance, and continued improvements; it is not required to use UltraVox.
+
+| | Core (free, open source) | Pro license (optional) |
+|---|---|---|
+| License | MIT source | Unlocks Pro features in the official build |
+| Platforms | macOS arm64, Windows x86_64, Linux x86_64 | Same |
+| Transcription | Microphone, local files, and supported URLs | Same |
+| Manual custom dictionary | Included; terms and aliases stay on device | Same |
+| Retex vocabulary | Not unlocked; Retex is never invoked | macOS: explicitly selected vaults only; read-only local scan |
+| Themes | Midnight, Olive, Nord Frost, Vapor, and the other free themes | The complete theme collection |
+| Meeting mode | Not unlocked | System audio and microphone capture |
+| Lecture mode | Not unlocked | System audio only; microphone excluded |
+| Voice Studio | Not unlocked | macOS: on-device voice cloning and speech generation |
+| Updates | Public release assets and checksums | Same, plus the authenticated Pareto release channel |
+
+Pro licenses are bought and activated in **Settings → Pro**, which also offers a 14-day trial on the current device. A Pro entitlement is a server-signed, device-bound token; it unlocks Pro features in the official build only.
+
+## Voice Studio
+
+Voice Studio on macOS, part of Pro, is powered by FluidAudio PocketTTS. Create a local voice from dictation recordings or an imported WAV (up to ten seconds of reference audio), then generate 24 kHz mono speech from text using a cloned or built-in voice. Models download on first use; cloning and synthesis run on-device. Clone only voices you have permission to use. See the [Voice Studio guide](voice-studio.md) for language packs, CLI commands, storage, and limitations.
+
+## Requirements
+
+- **macOS:** 14+ on Apple Silicon; macOS 15+ for Meeting mode, Lecture mode, and system-audio capture
+- **Linux:** x86_64 with WebKitGTK, compatible with the Ubuntu 22.04 baseline
+- **Windows:** Windows 10 or 11 on x86_64, using the NSIS installer
+- Microphone permission for speech recording
+- Accessibility permission when inserting transcripts into another app or using a modifier-only global shortcut
+- Screen Recording permission for Meeting mode and Lecture mode
+- Optional on macOS for Pro Retex vocabulary: an installed `retex` command and one or more vault directories explicitly selected in **Settings → Dictionary**
+
+## Install
+
+Download the [UltraVox v0.13.8 release](https://github.com/michael-berardi/ultravox/releases/tag/v0.13.8) and verify it against the SHA-256 file next to it. It is for Macs with Apple silicon.
+
+0.13.8 moves UltraVox to the bundle identifier `com.paretocybernetics.ultravox`. Earlier versions cannot install it through their built-in updater, so download it once by hand. On first launch it moves your settings, history, models and recordings forward, and macOS asks for each permission again.
+
+Use `UltraVox-macos-arm64.pkg`, or `UltraVox-macos-arm64.zip` if you prefer to copy the app yourself. This release has no Windows or Linux download.
+
+macOS packages are Developer ID signed, notarized by Apple, and staple-verified. The app installs to `/Applications/UltraVox.app`. Building from source gives you the same core without the Pro module; see [Build from source](#build-from-source). Development builds use a separate identity and do not share the permissions you gave the official app.
+
+## Quick start
+
+1. Launch UltraVox and grant only the permissions needed for your workflow.
+2. Choose an English or multilingual model and let it download.
+3. Set a global shortcut in **Settings → Shortcut**.
+4. Press the shortcut, speak, then press it again to transcribe.
+5. With an active UltraVox Pro license, use **Meeting mode** for system audio plus microphone, or **Lecture mode** for system audio only.
+
+## Licensing
+
+UltraVox source is available under the [MIT License](../LICENSE). The Pro module linked into official builds is proprietary: it is not part of this repository and is licensed separately by Pareto Cybernetics. Pro services, private release infrastructure, and commercial entitlements are provided separately as well.
+
+The MIT license does not grant rights to the UltraVox or Pareto Cybernetics names, logos, or other brand assets. Third-party rights remain with their respective owners. See [LEGAL_NOTICES.md](../LEGAL_NOTICES.md) and [`apps/desktop/LEGAL_NOTICES.md`](../apps/desktop/LEGAL_NOTICES.md) for bundled notices.
+
+No secrets, signing identities, or service credentials belong in the public repository.
+
+## Build from source
+
+The commands below target macOS with Homebrew and Xcode Command Line Tools. They require Node.js 22, pnpm 10.27.0, Rust, CMake, and libomp. Windows and Linux need their platform-specific Tauri prerequisites.
+
+```bash
+export DO_NOT_TRACK=1 HOMEBREW_NO_ANALYTICS=1
+git clone --recurse-submodules https://github.com/michael-berardi/ultravox.git
+cd ultravox
+brew install cmake libomp rust node@22
+export PATH="$(brew --prefix node@22)/bin:$PATH"
+npm install --global pnpm@10.27.0
+pnpm install --frozen-lockfile
+
+# Checks and tests (Rust tests require the generated frontend assets)
+pnpm desktop:check
+pnpm --filter ultravox-desktop build
+cargo test --workspace -j4
+pnpm --filter ultravox-desktop test
+
+# Build the open-source app (Pro module not included)
+CARGO_BUILD_JOBS=4 pnpm --filter ultravox-desktop tauri build --no-default-features --features custom-protocol
+```
+
+Source builds do not include the Pro module. Do not install a locally built app over an official installation when testing macOS permission continuity: signing identity affects permission grants.
+
+`pnpm test:all` currently includes a release contract that requires a publishing script absent from this public repository. Use the separate checks above for public-source contributions.
+
+## Architecture
+
+- **Tauri + React** provide the desktop shell and accessible interface.
+- **Rust** handles application state, audio, history, in-memory dictionary processing, permissioned Retex command invocation, downloads, and CLI tooling.
+- **Swift/FluidAudio bridges** provide macOS permissions, accessibility, meetings, system audio and Voice Studio speech synthesis.
+- **Phonon-2** (a 164 MB English model by Fermion Research, run in-process on the CPU) provides English transcription on macOS, Windows and Linux; **Whisper.cpp** provides multilingual transcription on Windows and Linux.
+- **The Pro module** (`apps/desktop/src-tauri/src/pro/`, `apps/desktop/src/pro/`) is compiled only into official builds and stays locked without a valid entitlement; the open-source build links stubs in its place.
+
+Optional platform integrations degrade safely when metadata or permissions are unavailable. Transcription history and audio stay on the device.
+
+## Contributing
+
+Issues and focused pull requests are welcome.
+
+1. Search existing issues before opening a duplicate.
+2. Describe the user-visible behavior, operating system version, and reproduction steps.
+3. Keep changes scoped and include tests for new observable behavior.
+4. Run the checks in [Build from source](#build-from-source) before submitting.
+
+Please do not include recordings, transcripts, credentials, private URLs, or personal system details in issues.
+
+## License and acknowledgements
+
+UltraVox source is available under the [MIT License](../LICENSE); the Pro module in official builds is proprietary and licensed separately. It builds on open-source work including:
+
+- [OpenSuperWhisper](https://github.com/Starmel/OpenSuperWhisper)
+- [whisper.cpp](https://github.com/ggerganov/whisper.cpp)
+- [Phonon-2](https://huggingface.co/FermionResearch/Phonon-2) by Fermion Research (CC-BY-4.0, derived from NVIDIA Parakeet TDT 0.6B v3; native engine Apache-2.0)
+- [FluidAudio](https://github.com/FluidInference/FluidAudio)
+- [autocorrect](https://github.com/huacnlee/autocorrect)
+- [voice-glow](https://libraries.dev/voice) by Jakub Antalik (MIT)
+
+Third-party licenses and notices remain with their respective projects. See [`apps/desktop/LEGAL_NOTICES.md`](../apps/desktop/LEGAL_NOTICES.md) for bundled notices.
