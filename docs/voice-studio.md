@@ -64,7 +64,7 @@ ultravox-control studio-speak builtin:alba "The blue notebook is on the table." 
 ultravox-control transcribe "$ULTRAVOX_DATA_DIR/roundtrip.wav" v2
 ```
 
-Compare the printed transcription with the sentence; use `v3` for multilingual transcription. This checks intelligibility, not speaker identity, permission, or perfect fidelity. Transcription models may also need a first-use download.
+Compare the Phonon-2 transcription with the English sentence. This checks intelligibility, not speaker identity, permission, or perfect fidelity. Download Phonon-2 in the app first.
 
 ## Local data and privacy
 

@@ -19,7 +19,7 @@ crates/ultravox-macos-bridge/
 
 ## Capabilities
 
-- FluidAudio/Core ML transcription and model preparation
+- FluidAudio PocketTTS voice cloning and speech synthesis (transcription runs in `ultravox-core`)
 - Microphone and Screen Recording permission checks
 - Accessibility trust, caret positioning, and text insertion
 - Global recording and meeting shortcuts

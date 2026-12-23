@@ -18,7 +18,7 @@ use tokio::net::UnixStream;
 use ultravox_macos_bridge as bridge;
 use uuid::Uuid;
 
-const USAGE: &str = "Usage: ultravox-control [version|health|status|model-catalog|history-smoke|download-smoke|shortcut-config-smoke|dictionary-smoke|dictionary-apply <text> <dictionary>|retex-scan <vault> [vault...]|retex-apply <vault> <text>|audio-devices|live-record-smoke|recording-id-db-smoke|paste-bridge-dry-run|caret-bridge-dry-run|transcribe-fixture-smoke|transcribe <path> [v2|v3]|import-smoke <path> [v2|v3]|permission-status|voice-health|voice-start|voice-stop <id>|voice-status <id>|voice-cancel <id>]";
+const USAGE: &str = "Usage: ultravox-control [version|health|status|model-catalog|history-smoke|download-smoke|shortcut-config-smoke|dictionary-smoke|dictionary-apply <text> <dictionary>|retex-scan <vault> [vault...]|retex-apply <vault> <text>|audio-devices|live-record-smoke|recording-id-db-smoke|paste-bridge-dry-run|caret-bridge-dry-run|transcribe-fixture-smoke|transcribe <path> [v2]|import-smoke <path> [v2]|permission-status|voice-health|voice-start|voice-stop <id>|voice-status <id>|voice-cancel <id>]";
 
 #[cfg(all(test, unix))]
 mod permission_ipc_tests {
@@ -633,7 +633,7 @@ fn run_transcribe_fixture_smoke() -> Result<(), String> {
     }
 
     {
-        let result = transcribe_any(fixture_path.to_string_lossy().as_ref(), "v2")
+        let result = transcribe_any(fixture_path.to_string_lossy().as_ref())
             .map_err(|e| format!("transcribe fixture failed: {e}"))?;
         if result.is_empty() {
             return Err("transcribe fixture returned empty text".to_string());
@@ -661,8 +661,8 @@ fn run_transcribe_fixture_smoke() -> Result<(), String> {
 
 /// Mirrors the app's dropped-file import path: decode any media file to a
 /// 16 kHz mono WAV with `decode_media_file_to_wav`, then transcribe it with
-/// the same bridge the app uses, verifying the speech content survives.
-fn run_import_smoke(path: &str, version: &str) -> Result<(), String> {
+/// the same engine the app uses, verifying the speech content survives.
+fn run_import_smoke(path: &str) -> Result<(), String> {
     if path.is_empty() {
         return Err("media path is required".to_string());
     }
@@ -681,8 +681,8 @@ fn run_import_smoke(path: &str, version: &str) -> Result<(), String> {
     }
 
     {
-        let result = transcribe_any(decoded.to_string_lossy().as_ref(), version);
-        let empty_cause = empty_text_error(&decoded, version);
+        let result = transcribe_any(decoded.to_string_lossy().as_ref());
+        let empty_cause = empty_text_error(&decoded);
         let _ = std::fs::remove_file(&decoded);
         let result = result?;
         if result.is_empty() {
@@ -722,44 +722,21 @@ fn cli_models_dir() -> PathBuf {
     }
 }
 
-/// English (`v2`) uses Phonon-2 when it is installed; `v3` (multilingual) uses the macOS bridge.
-fn transcribe_any(path: &str, version: &str) -> Result<String, String> {
+/// Keep the existing v2 CLI spelling for English, without falling back to
+/// the native bridge (which can start a model download on its own).
+fn transcribe_any(path: &str) -> Result<String, String> {
     let input = ultravox_core::prepare_transcription_audio(std::path::Path::new(path))
         .map_err(|e| e.to_string())?;
-    let normalized_path = input.path().to_string_lossy();
-    let path = normalized_path.as_ref();
-    if version != "v3" {
-        let dir = cli_models_dir();
-        if ultravox_core::phonon::is_installed(&dir) {
-            return ultravox_core::phonon::transcribe_file(&dir, std::path::Path::new(path), None)
-                .map_err(|e| e.to_string());
-        }
+    let dir = cli_models_dir();
+    if !ultravox_core::phonon::is_installed(&dir) {
+        return Err(format!("no model for v2: install Phonon-2 in {}", dir.display()));
     }
-    #[cfg(target_os = "macos")]
-    {
-        let text = bridge::transcribe_file_with_version(path, version)
-            .map_err(|_| format!("the {version} model is not available"))?;
-        if text.trim().is_empty() {
-            return Err(empty_text_error(input.path(), version));
-        }
-        Ok(text)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Err(format!(
-            "no model for {version}: install Phonon-2 in {}",
-            cli_models_dir().display()
-        ))
-    }
+    ultravox_core::phonon::transcribe_file(&dir, input.path(), None).map_err(|e| e.to_string())
 }
 
 /// Error for a transcription that produced no text, naming why (silent audio, no speech found).
-fn empty_text_error(wav: &std::path::Path, version: &str) -> String {
-    let cause = if version != "v3" && ultravox_core::phonon::is_installed(&cli_models_dir()) {
-        ultravox_core::phonon::explain_empty(wav)
-    } else {
-        "the model returned no text".to_string()
-    };
+fn empty_text_error(wav: &std::path::Path) -> String {
+    let cause = ultravox_core::phonon::explain_empty(wav);
     format!("transcription returned empty text: {cause}")
 }
 
@@ -777,10 +754,10 @@ fn run_transcribe(path: &str, version: &str) -> Result<(), String> {
     }
 
     {
-        let result = transcribe_any(path.to_string_lossy().as_ref(), version)
+        let result = transcribe_any(path.to_string_lossy().as_ref())
             .map_err(|e| format!("transcription failed: {e}"))?;
         if result.is_empty() {
-            return Err(empty_text_error(&path, version));
+            return Err(empty_text_error(&path));
         }
         println!("transcribe: ok");
         println!("  path: {}", path.display());
@@ -947,7 +924,7 @@ fn print_voice(voice: &ultravox_core::voice_studio::VoiceProfile) {
     );
 }
 
-const TRANSCRIBE_USAGE: &str = "Usage: ultravox-control transcribe <path> [v2|v3]";
+const TRANSCRIBE_USAGE: &str = "Usage: ultravox-control transcribe <path> [v2]";
 
 #[cfg(feature = "ultravox-pro")]
 fn run_studio(command: &str, args: &[String]) -> Result<(), String> {
@@ -1106,7 +1083,7 @@ async fn main() -> ExitCode {
             if path == "--help" || path == "-h" {
                 println!("{TRANSCRIBE_USAGE}");
                 Ok(())
-            } else if path.is_empty() || args.len() > 4 || !matches!(version, "v2" | "v3") {
+            } else if path.is_empty() || args.len() > 4 || version != "v2" {
                 Err(TRANSCRIBE_USAGE.into())
             } else {
                 run_transcribe(path, version)
@@ -1115,7 +1092,11 @@ async fn main() -> ExitCode {
         "import-smoke" => {
             let path = args.get(2).map(|s| s.as_str()).unwrap_or("");
             let version = args.get(3).map(|s| s.as_str()).unwrap_or("v2");
-            run_import_smoke(path, version)
+            if args.len() > 4 || version != "v2" {
+                Err("Usage: ultravox-control import-smoke <path> [v2]".into())
+            } else {
+                run_import_smoke(path)
+            }
         }
         #[cfg(all(feature = "local-qa", unix))]
         "renderer-health" | "renderer-stats" | "renderer-capture" => run_renderer_qa(command, &args[2..]).await,

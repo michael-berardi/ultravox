@@ -644,43 +644,26 @@ pub fn transcribe_file(state: State<AppState>, path: String) -> TranscriptionRes
             return failed();
         }
     };
-    let normalized_path = input.path().to_string_lossy();
-    let path = normalized_path.as_ref();
     let Ok(models_dir) = state.models_dir() else {
         return failed();
     };
-    if ultravox_core::phonon::is_installed(&models_dir) {
-        return match ultravox_core::phonon::transcribe_file(
-            &models_dir,
-            std::path::Path::new(&path),
-            None,
-        ) {
-            Ok(text) if !text.trim().is_empty() => TranscriptionResult {
-                text,
-                success: true,
-            },
-            Ok(_) => {
-                eprintln!("transcribe_file failed: {}", ultravox_core::phonon::explain_empty(input.path()));
-                failed()
-            },
-            Err(error) => {
-                eprintln!("transcribe_file failed: {error}");
-                failed()
-            }
-        };
-    }
-    #[cfg(target_os = "macos")]
-    if let Ok(text) = bridge::transcribe_file(path) {
-        if text.trim().is_empty() {
-            eprintln!("transcribe_file failed: {}", ultravox_core::phonon::explain_empty(input.path()));
-            return failed();
-        }
-        return TranscriptionResult {
+    match ultravox_core::phonon::transcribe_file(&models_dir, input.path(), None) {
+        Ok(text) if !text.trim().is_empty() => TranscriptionResult {
             text,
             success: true,
-        };
+        },
+        Ok(_) => {
+            eprintln!(
+                "transcribe_file failed: {}",
+                ultravox_core::phonon::explain_empty(input.path())
+            );
+            failed()
+        }
+        Err(error) => {
+            eprintln!("transcribe_file failed: {error}");
+            failed()
+        }
     }
-    failed()
 }
 
 // Core command stubs wired into the Tauri invoke handler. These implement the
@@ -743,15 +726,15 @@ pub async fn set_settings(state: State<'_, AppState>, mut config: AppConfig) -> 
         )
     })?;
 
+    manager.set(config).map_err(|error| error.to_string())?;
+    // Compare and emit the normalized selection, not stale renderer settings.
+    let config = manager.get().clone();
     let models_directory_changed = previous.models_directory != config.models_directory;
     let selected_model_changed = models_directory_changed
         || previous.selected_engine != config.selected_engine
         || previous.fluid_audio_model_version != config.fluid_audio_model_version
         || previous.selected_whisper_model_path != config.selected_whisper_model_path
         || previous.model_language != config.model_language;
-    manager
-        .set(config.clone())
-        .map_err(|error| error.to_string())?;
     drop(manager);
 
     if models_directory_changed {
@@ -837,9 +820,7 @@ pub fn get_download_progress(state: State<AppState>, id: Uuid) -> Result<Downloa
         .ok_or_else(|| "download not found".to_string())
 }
 
-/// Prepare a model for use. For FluidAudio models this routes to the native
-/// Swift bridge which downloads and loads the CoreML assets. For other models
-/// it falls back to the HTTP download manager.
+/// Install Phonon-2 or download the platform's Whisper model.
 #[tauri::command]
 pub async fn prepare_model(state: State<'_, AppState>, model_id: String) -> Result<bool, String> {
     let catalog = &state.catalog;
@@ -862,29 +843,10 @@ pub async fn prepare_model(state: State<'_, AppState>, model_id: String) -> Resu
                         eprintln!("removed superseded model {}", path.display());
                     }
                 }
-                Err(error) => eprintln!(
-                    "Phonon-2 failed to load, keeping the previous English model: {error}"
-                ),
+                Err(error) => eprintln!("Phonon-2 failed to load: {error}"),
             }
         });
         return Ok(true);
-    }
-
-    #[cfg(target_os = "macos")]
-    if model.family == ultravox_core::ModelFamily::FluidAudio {
-        let version = match model.version {
-            ultravox_core::ModelVersion::V3 => "v3",
-            _ => "v2",
-        };
-        let directory = state
-            .config
-            .lock()
-            .map_err(|e| format!("lock poisoned: {e}"))?
-            .get()
-            .models_directory
-            .clone();
-        let prepared = bridge::prepare_model(version, directory.as_deref());
-        return Ok(prepared);
     }
 
     let request = ModelDownload {
@@ -932,22 +894,6 @@ pub fn is_model_downloaded(state: State<AppState>, model_id: String) -> Result<b
         return Ok(ultravox_core::phonon::is_installed(&state.models_dir()?));
     }
 
-    #[cfg(target_os = "macos")]
-    if model.family == ultravox_core::ModelFamily::FluidAudio {
-        let version = match model.version {
-            ultravox_core::ModelVersion::V3 => "v3",
-            _ => "v2",
-        };
-        let directory = state
-            .config
-            .lock()
-            .map_err(|e| format!("lock poisoned: {e}"))?
-            .get()
-            .models_directory
-            .clone();
-        return Ok(bridge::is_model_downloaded(version, directory.as_deref()));
-    }
-
     let manager = state
         .downloads
         .lock()
@@ -964,19 +910,7 @@ pub fn get_model_progress(state: State<AppState>, model_id: String) -> Result<f6
     if model.family == ultravox_core::ModelFamily::Phonon {
         return Ok(ultravox_core::phonon::install_progress());
     }
-    let version = match model.version {
-        ultravox_core::ModelVersion::V3 => "v3",
-        _ => "v2",
-    };
-    #[cfg(target_os = "macos")]
-    {
-        Ok(bridge::model_progress(version))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = version;
-        Ok(0.0)
-    }
+    Ok(0.0)
 }
 
 #[tauri::command]

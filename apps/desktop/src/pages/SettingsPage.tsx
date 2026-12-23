@@ -22,6 +22,7 @@ import {
   copyToClipboard,
   type DictionarySkillInfo as DictionarySkillInfoPayload,
 } from "../ipc";
+import { selectedModelId as resolveModelId } from "../lib/modelSelection";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { THEMES, isFreeTheme } from "../themes";
 import { BrandMark, startHeaderDrag } from "../components/BrandMark";
@@ -470,7 +471,7 @@ function ModelSettings({ config, onChange }: SettingsSectionProps) {
         if (!cancelled) {
           setCatalog(visibleCatalog);
           setDownloaded(statuses);
-          if (visibleCatalog.length !== 2) {
+          if (!visibleCatalog.some((model) => model.is_default)) {
             setModelError("The model catalog is incomplete. Restart UltraVox and try again.");
           }
         }
@@ -526,24 +527,20 @@ function ModelSettings({ config, onChange }: SettingsSectionProps) {
     };
   }, [preparing]);
 
-  const mode: "english" | "multilingual" =
-    config.model_language === "multilingual" ? "multilingual" : "english";
-  const selectedModelId = catalog.find((model) =>
-    model.id.includes(mode === "multilingual" ? "multilingual" : "-en"),
-  )?.id;
+  const selectedModelId = resolveModelId(catalog, config.model_language);
 
   const setMode = (next: "english" | "multilingual") => {
     const usesWhisper = catalog.some((model) => model.family === "whisper");
     onChange({
       selected_engine: usesWhisper ? "whisper" : "fluidaudio",
-      fluid_audio_model_version: next === "english" ? "v2" : "v3",
+      fluid_audio_model_version: "v2",
       whisper_language: next === "english" ? "en" : "auto",
       model_language: next,
     });
   };
 
   const onDownload = async (model: ModelEntry) => {
-    const modelMode = model.id.includes("multilingual") ? "multilingual" : "english";
+    const modelMode = model.family === "whisper" ? "multilingual" : "english";
     setMode(modelMode);
     setModelError(null);
     setProgress((current) => ({ ...current, [model.id]: 0 }));
@@ -598,7 +595,7 @@ function ModelSettings({ config, onChange }: SettingsSectionProps) {
           <div className="model-option-list" role="radiogroup" aria-label="Transcription model">
             {catalog.map((model) => {
               const modelMode =
-                model.id.includes("multilingual") ? "multilingual" : "english";
+                model.family === "whisper" ? "multilingual" : "english";
               const title = modelMode === "english" ? "English" : "Multilingual";
               const isSelected = model.id === selectedModelId;
               const isDownloaded = downloaded[model.id];

@@ -30,8 +30,11 @@ fn main() {
         swift_package_dir.join("Sources").display()
     );
 
+    let jobs = env::var("NUM_JOBS").unwrap_or_else(|_| "1".into());
     let status = Command::new("swift")
         .arg("build")
+        .arg("-j")
+        .arg(&jobs)
         .arg("-c")
         .arg(&swift_build_config)
         .current_dir(&swift_package_dir)

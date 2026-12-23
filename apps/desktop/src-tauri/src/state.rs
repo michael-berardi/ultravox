@@ -387,6 +387,60 @@ mod whisper_integration_test {
     }
 }
 
+/// Resolve symlink aliases in the existing prefix without requiring a first-run
+/// production directory. Only NotFound permits walking upward; fail closed on
+/// permissions and dangling symlinks rather than accepting an ambiguous path.
+fn canonicalize_missing(path: &std::path::Path) -> std::io::Result<PathBuf> {
+    match path.canonicalize() {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::symlink_metadata(path).is_ok() {
+                return Err(error);
+            }
+            let name = path.file_name().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "directory has no final component",
+                )
+            })?;
+            let parent = path.parent().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "directory has no parent")
+            })?;
+            Ok(canonicalize_missing(parent)?.join(name))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod data_dir_tests {
+    #[test]
+    fn resolves_absent_production_directory() {
+        let root = std::env::current_dir().unwrap();
+        let absent = root
+            .join(format!("absent-production-{}", std::process::id()))
+            .join("data");
+        assert!(!absent.exists());
+        assert_eq!(
+            super::canonicalize_missing(&absent).unwrap(),
+            root.canonicalize()
+                .unwrap()
+                .join(absent.strip_prefix(&root).unwrap())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_dangling_symlink() {
+        let root = std::env::current_dir().unwrap();
+        let link = root.join(format!("dangling-production-{}", std::process::id()));
+        std::os::unix::fs::symlink("nonexistent-production-target", &link).unwrap();
+        let result = super::canonicalize_missing(&link.join("data"));
+        std::fs::remove_file(link).unwrap();
+        assert!(result.is_err());
+    }
+}
+
 /// All desktop-owned stores share this root. Mirror builds require an explicit
 /// existing sandbox and reject production roots (including symlink aliases).
 pub(crate) fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
@@ -396,7 +450,7 @@ pub(crate) fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
         let path = override_dir
             .ok_or("mirror-debug requires ULTRAVOX_DATA_DIR pointing to an existing sandbox")?;
         let path = path.canonicalize().map_err(|e| e.to_string())?;
-        let production = production.canonicalize().map_err(|e| e.to_string())?;
+        let production = canonicalize_missing(&production).map_err(|e| e.to_string())?;
         if path.starts_with(&production) || production.starts_with(&path) {
             return Err("mirror data directory overlaps production".into());
         }
@@ -1244,12 +1298,8 @@ impl AppState {
             }
         }
 
-        // Cancel an active transcription task. The task is aborted first so
-        // the Rust side cannot continue after a successful cancellation, then
-        // the native engine is asked to cancel the same recording identity.
-        // The native call may fail because the Swift actor has not claimed the
-        // job yet, but the abort handle already stops the Rust task from using
-        // any result, closing the handoff race.
+        // Abort the task before asking Phonon-2 to stop, so a racing result
+        // can't reach history or the clipboard after cancellation.
         let mut cancelled = false;
         {
             let active = self.active_transcription.lock().await;
@@ -1257,10 +1307,6 @@ impl AppState {
                 if task.recording_id == id {
                     task.abort_handle.abort();
                     ultravox_core::phonon::cancel(&id.to_string());
-                    #[cfg(target_os = "macos")]
-                    {
-                        let _ = bridge::cancel_transcription(&id.to_string());
-                    }
                     cancelled = true;
                 } else {
                     return Err("another transcription is active".to_string());
@@ -1382,27 +1428,19 @@ impl AppState {
                 return;
             }
         };
-        let (english, version, directory) = match self.config.lock() {
-            Ok(config) => {
-                let config = config.get();
-                (
-                    config.model_language != "multilingual"
-                        && config.fluid_audio_model_version != "v3",
-                    config.fluid_audio_model_version.clone(),
-                    config.models_directory.clone(),
-                )
-            }
+        #[cfg(target_os = "macos")]
+        let english = true;
+        #[cfg(not(target_os = "macos"))]
+        let english = match self.config.lock() {
+            Ok(config) => config.get().model_language != "multilingual",
             Err(error) => {
                 eprintln!("model warmup skipped: config lock poisoned: {error}");
                 return;
             }
         };
-        #[cfg(not(target_os = "macos"))]
-        let _ = (&version, &directory);
         tauri::async_runtime::spawn(async move {
             let started = Instant::now();
             if allow_download && english && !ultravox_core::phonon::is_installed(&models_dir) {
-                // Existing installs keep working on their old English model until this finishes.
                 if let Err(error) = ultravox_core::phonon::install(models_dir.clone()).await {
                     eprintln!("Phonon-2 download failed: {error}");
                 }
@@ -1421,9 +1459,7 @@ impl AppState {
                         phonon_ready = true;
                         eprintln!("Phonon-2 ready in {:.2}s", started.elapsed().as_secs_f64());
                     }
-                    Ok(Err(error)) => eprintln!(
-                        "Phonon-2 failed to load, keeping the previous English model: {error}"
-                    ),
+                    Ok(Err(error)) => eprintln!("Phonon-2 failed to load: {error}"),
                     Err(error) => eprintln!("Phonon-2 warmup task failed: {error}"),
                 }
             }
@@ -1443,33 +1479,11 @@ impl AppState {
                     eprintln!("removed superseded model {}", path.display());
                 }
             }
-            if english {
-                return;
-            }
-            #[cfg(target_os = "macos")]
-            {
-                if !bridge::is_model_downloaded(&version, directory.as_deref()) {
-                    eprintln!("Parakeet warmup skipped: selected model is not downloaded");
-                    return;
-                }
-                let warmup = tokio::task::spawn_blocking(move || {
-                    bridge::prepare_model(&version, directory.as_deref())
-                })
-                .await;
-                match warmup {
-                    Ok(true) => eprintln!(
-                        "Parakeet model ready in {:.2}s",
-                        started.elapsed().as_secs_f64()
-                    ),
-                    Ok(false) => eprintln!("Parakeet model warmup failed"),
-                    Err(error) => eprintln!("Parakeet model warmup task failed: {error}"),
-                }
-            }
         });
     }
 
     /// Runs the full transcription flow for a completed recording: update
-    /// history to `Transcribing`, call the native transcription bridge, update
+    /// history to `Transcribing`, run the transcription engine, update
     /// history with the result, emit completion events, and optionally paste.
     ///
     /// Pipeline: audio -> history -> transcribe -> paste/events.
@@ -1545,20 +1559,9 @@ impl AppState {
 
         // Native engines are CPU-bound, so keep them off the async runtime.
         let models_dir_for_phonon = self.models_dir()?;
-        #[cfg(target_os = "macos")]
-        let (fluid_version, models_directory, recording_id_for_task) = {
-            let cfg = self.config.lock().map_err(|e| e.to_string())?;
-            (
-                cfg.get().fluid_audio_model_version.clone(),
-                cfg.get().models_directory.clone(),
-                id.to_string(),
-            )
-        };
-        #[cfg(not(target_os = "macos"))]
         let recording_id_for_task = id.to_string();
         #[cfg(not(target_os = "macos"))]
-        let (model_path, whisper_options, english_selected) = {
-            let models_dir = self.models_dir()?;
+        let (model_path, whisper_options, english) = {
             let cfg = self.config.lock().map_err(|e| e.to_string())?;
             let config = cfg.get();
             // English is Phonon-2; the Whisper base.en file is only a fallback while an
@@ -1572,7 +1575,7 @@ impl AppState {
                 config
                     .selected_whisper_model_path
                     .clone()
-                    .unwrap_or_else(|| models_dir.join(filename)),
+                    .unwrap_or_else(|| models_dir_for_phonon.join(filename)),
                 WhisperOptions {
                     language: config.whisper_language.0.clone(),
                     translate: config.translate_to_english,
@@ -1587,72 +1590,31 @@ impl AppState {
                 config.model_language != "multilingual",
             )
         };
-        #[cfg(target_os = "macos")]
-        let english = fluid_version != "v3";
-        #[cfg(not(target_os = "macos"))]
-        let english = english_selected;
         let text = tokio::task::spawn_blocking(move || {
             // Validate before model selection/fallback, retaining derived audio until decoding ends.
             let input = ultravox_core::prepare_transcription_audio(&audio_path)
                 .map_err(|e| e.to_string())?;
             let audio_path = input.path();
-            #[cfg(target_os = "macos")]
-            let path = audio_path.to_string_lossy();
-            if english {
-                let mut phonon_error = None;
-                if ultravox_core::phonon::is_installed(&models_dir_for_phonon) {
-                    match ultravox_core::phonon::transcribe_file(
-                        &models_dir_for_phonon,
-                        &audio_path,
-                        Some(&recording_id_for_task),
-                    ) {
-                        Ok(text) => return Ok(text),
-                        Err(ultravox_core::phonon::PhononError::Cancelled) => {
-                            return Err("transcription cancelled".to_string())
-                        }
-                        Err(error) => phonon_error = Some(error.to_string()),
-                    }
-                }
-                // Phonon-2 is still downloading, or could not run on this machine: use the
-                // previous English model if it is still on disk (it is only removed after
-                // Phonon-2 has loaded successfully).
-                #[cfg(target_os = "macos")]
-                let legacy_present = bridge::is_model_downloaded("v2", models_directory.as_deref());
-                #[cfg(not(target_os = "macos"))]
-                let legacy_present = model_path.is_file();
-                if !legacy_present {
-                    return Err(phonon_error.unwrap_or_else(|| {
-                        "Phonon-2 is still downloading; try again in a minute".to_string()
-                    }));
-                }
-                if let Some(error) = phonon_error {
-                    eprintln!("Phonon-2 failed ({error}); using the previous English model");
-                }
-            }
-            #[cfg(target_os = "macos")]
-            {
-                bridge::transcribe_file_with_version_for_recording_in_directory(
-                    &path,
-                    &fluid_version,
-                    &recording_id_for_task,
-                    models_directory.as_deref(),
-                )
-                .map_err(|_| "transcription failed".to_string())
-                .and_then(|text| {
-                    if text.trim().is_empty() {
-                        Err(format!(
-                            "transcription returned empty text: {}",
-                            ultravox_core::phonon::explain_empty(audio_path)
-                        ))
-                    } else {
-                        Ok(text)
-                    }
-                })
-            }
             #[cfg(not(target_os = "macos"))]
-            {
-                transcribe_with_whisper(&audio_path, &model_path, whisper_options)
+            if !english {
+                return transcribe_with_whisper(audio_path, &model_path, whisper_options);
             }
+            let result = ultravox_core::phonon::transcribe_file(
+                &models_dir_for_phonon,
+                audio_path,
+                Some(&recording_id_for_task),
+            );
+            #[cfg(not(target_os = "macos"))]
+            if let Err(error) = &result {
+                // Upgraded Windows/Linux installs may still have Whisper base.en.
+                if !matches!(error, ultravox_core::phonon::PhononError::Cancelled)
+                    && model_path.is_file()
+                {
+                    eprintln!("Phonon-2 failed ({error}); using the previous English model");
+                    return transcribe_with_whisper(audio_path, &model_path, whisper_options);
+                }
+            }
+            result.map_err(|error| error.to_string())
         })
         .await
         .map_err(|e| e.to_string())?;

@@ -18,6 +18,9 @@ fail() {
 DEST="${TMP}/oss"
 bash "$EXPORT" "$DEST" >/dev/null
 
+# Public contracts must work without private publishing tooling.
+(cd "$DEST" && pnpm test:public)
+
 # The export carries the open-source build inputs...
 for rel in README.md LICENSE package.json Cargo.toml \
   apps/desktop/src-tauri/src/lib.rs Scripts/build-pkg.sh Scripts/verify-app.sh \

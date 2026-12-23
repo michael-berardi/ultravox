@@ -1,7 +1,7 @@
 {
   "name": "ultravox-desktop",
   "private": true,
-  "version": "0.13.8",
+  "version": "0.13.10",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -25,6 +25,7 @@
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.2.7",
+    "@types/node": "^22.20.8",
     "@types/react": "^18.3.18",
     "@types/react-dom": "^18.3.5",
     "@vitejs/plugin-react": "^4.3.4",

@@ -187,6 +187,22 @@ impl Default for AppConfig {
     }
 }
 
+impl AppConfig {
+    /// Keep the legacy settings keys for compatibility. On macOS the English
+    /// selection now always means Phonon-2, including for pre-upgrade clients.
+    fn normalize_model(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            if self.model_language != "english" || self.fluid_audio_model_version != "v2" {
+                self.whisper_language = Language::default();
+            }
+            self.selected_engine = Engine::FluidAudio;
+            self.fluid_audio_model_version = "v2".into();
+            self.model_language = default_model_language();
+        }
+    }
+}
+
 /// Manages loading, saving, and updating `AppConfig`.
 #[derive(Debug)]
 pub struct ConfigManager {
@@ -215,11 +231,12 @@ impl ConfigManager {
         } else {
             AppConfig::default()
         };
+        config.normalize_model();
         let previous_version = config.config_version;
         let migrated = existed && previous_version < CURRENT_CONFIG_VERSION;
         // v6 removes the retired player/equalizer preferences. Serde ignores
         // those legacy keys; migration saves only supported settings, without
-        // changing shortcuts, model selection or granted v5 Retex permissions.
+        // changing shortcuts or granted v5 Retex permissions.
         if existed && previous_version < 5 {
             // v5 moves Retex vault grants behind a native backend chooser. Old
             // renderer-authored paths are deliberately not grandfathered in.
@@ -248,7 +265,8 @@ impl ConfigManager {
     }
 
     /// Replace the current configuration and persist it.
-    pub fn set(&mut self, config: AppConfig) -> Result<(), ConfigError> {
+    pub fn set(&mut self, mut config: AppConfig) -> Result<(), ConfigError> {
+        config.normalize_model();
         let previous = std::mem::replace(&mut self.config, config);
         if let Err(error) = self.save() {
             self.config = previous;
@@ -300,6 +318,44 @@ impl ConfigManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn legacy_model_settings_use_english_on_load_and_save() {
+        let directory =
+            std::env::temp_dir().join(format!("ultravox-model-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(ConfigManager::FILE_NAME);
+        for (version, language) in [
+            ("v2", "english"),
+            ("v2", "multilingual"),
+            ("v3", "multilingual"),
+        ] {
+            let settings = format!(
+                r#"config_version = 6
+selected_engine = "fluidaudio"
+fluid_audio_model_version = "{version}"
+model_language = "{language}"
+whisper_language = "{whisper}"
+theme = "crystal"
+"#,
+                whisper = if language == "english" { "en" } else { "auto" }
+            );
+            std::fs::write(&path, &settings).unwrap();
+            let mut manager = ConfigManager::new(&directory).unwrap();
+            let normalized = manager.get().clone();
+            assert_eq!(normalized.selected_engine, Engine::FluidAudio);
+            assert_eq!(normalized.fluid_audio_model_version, "v2");
+            assert_eq!(normalized.model_language, "english");
+            assert_eq!(normalized.whisper_language.0, "en");
+            assert_eq!(normalized.theme, "crystal");
+            manager.set(toml::from_str(&settings).unwrap()).unwrap();
+            let saved: AppConfig =
+                toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(saved, normalized);
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn default_engine_is_fluidaudio_v2() {
@@ -497,6 +553,9 @@ model_language = "english"
         assert_eq!(cfg.key_combination, "Control+J");
         assert!(cfg.hold_to_record);
         assert_eq!(cfg.theme, "crystal");
+        #[cfg(target_os = "macos")]
+        assert_eq!(cfg.model_language, "english");
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(cfg.model_language, "multilingual");
         assert_eq!(cfg.custom_dictionary, "UltraVox = Ultra Box");
         assert_eq!(cfg.retex_vault_paths, vec![PathBuf::from("/granted/vault")]);

@@ -87,45 +87,6 @@ int32_t ultravox_macos_bridge_hide_indicator(void);
  * transcribes. begin returns a token; end returns 1 if it was held. */
 int64_t ultravox_macos_bridge_begin_latency_activity(const char *reason);
 int32_t ultravox_macos_bridge_end_latency_activity(int64_t token);
-/* Transcribes the audio file at path using FluidAudio / CoreML.
- * Defaults to the English v2 model. On success, writes a malloc-allocated
- * string into *text and returns 1. Caller must free *text with
- * ultravox_macos_bridge_free_string.
- */
-int32_t ultravox_macos_bridge_transcribe_file(const char *path, char **text);
-
-/* Same as ultravox_macos_bridge_transcribe_file, but lets the caller choose the
- * model version. version should be "v2" (English) or "v3" (multilingual).
- * recording_id enables targeted cancellation; directory optionally selects a
- * custom model cache.
- */
-int32_t ultravox_macos_bridge_transcribe_file_with_version(
-    const char *path,
-    const char *version,
-    const char *recording_id,
-    const char *directory,
-    char **text
-);
-
-/* Cancels the active FluidAudio transcription for the given recording_id.
- * Returns 1 if a matching in-flight transcription was found and cancelled,
- * 0 otherwise. Safe to call from any thread; the shared engine will not cancel
- * a different recording.
- */
-int32_t ultravox_macos_bridge_cancel_transcription(const char *recording_id);
-
-/* Downloads/loads FluidAudio model assets in the optional custom cache
- * directory.
- */
-int32_t ultravox_macos_bridge_prepare_model(
-    const char *version,
-    const char *directory
-);
-int32_t ultravox_macos_bridge_is_model_downloaded(
-    const char *version,
-    const char *directory
-);
-double ultravox_macos_bridge_get_model_progress(const char *version);
 
 #ifdef __cplusplus
 }

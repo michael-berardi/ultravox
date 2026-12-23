@@ -73,22 +73,7 @@ fn phonon_entry() -> ModelEntry {
 impl Default for ModelCatalog {
     fn default() -> Self {
         #[cfg(target_os = "macos")]
-        let models = vec![
-            phonon_entry(),
-            ModelEntry {
-                id: "fluidaudio-multilingual-v3".to_string(),
-                family: ModelFamily::FluidAudio,
-                version: ModelVersion::V3,
-                name: "Multilingual (Parakeet v3)".to_string(),
-                description: "Multilingual transcription model supporting 100+ languages."
-                    .to_string(),
-                url: "https://huggingface.co/fluidaudio/asr-multilingual-v3/resolve/main/model.bin"
-                    .to_string(),
-                filename: "fluidaudio-multilingual-v3.bin".to_string(),
-                size_bytes: Some(483_311_616),
-                is_default: false,
-            },
-        ];
+        let models = vec![phonon_entry()];
         #[cfg(not(target_os = "macos"))]
         let models = vec![
             phonon_entry(),
@@ -141,11 +126,15 @@ mod tests {
     }
 
     #[test]
-    fn catalog_includes_multilingual_v3() {
+    fn catalog_matches_platform_support() {
         let catalog = ModelCatalog::default();
-        let m = catalog
-            .get("fluidaudio-multilingual-v3")
-            .expect("v3 model should exist");
-        assert!(matches!(m.version, ModelVersion::V3));
+        assert!(catalog.get("fluidaudio-multilingual-v3").is_none());
+        #[cfg(target_os = "macos")]
+        assert_eq!(catalog.models.len(), 1);
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            catalog.get("whisper-base-multilingual").unwrap().family,
+            ModelFamily::Whisper
+        );
     }
 }

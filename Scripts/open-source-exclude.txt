@@ -15,6 +15,7 @@
 Scripts/build-organization-bundle
 Scripts/mirror-control
 Scripts/publish-release.sh
+Scripts/tests/publish-contract.sh
 
 # Internal identity-recovery operations and mock security fixtures:
 docs/recovery-release.md

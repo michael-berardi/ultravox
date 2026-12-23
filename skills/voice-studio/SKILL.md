@@ -64,6 +64,6 @@ ultravox-control studio-speak builtin:alba "The blue notebook is on the table." 
 ultravox-control transcribe "$ULTRAVOX_DATA_DIR/roundtrip.wav" v2
 ```
 
-Compare the printed transcript to the intended words (use `v3` for multilingual transcription). Roundtrip transcription is not identity verification or proof of consent. Report actual output paths, listening/transcription outcomes, and any download failure; never claim success from status alone. Review model-card licensing before redistribution. Delete only the authorized scratch artifacts after review; deleting a voice does not erase originals, exports, generated speech, or backups.
+Compare the Phonon-2 transcript to the intended English words. Roundtrip transcription is not identity verification or proof of consent. Report actual output paths, listening/transcription outcomes, and any download failure; never claim success from status alone. Review model-card licensing before redistribution. Delete only the authorized scratch artifacts after review; deleting a voice does not erase originals, exports, generated speech, or backups.
 
 Implementation references and storage layout: `docs/voice-studio.md`, especially its cross-check table.

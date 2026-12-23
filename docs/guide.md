@@ -39,9 +39,9 @@ Voice Studio on macOS, part of Pro, is powered by FluidAudio PocketTTS. Create a
 
 ## Install
 
-Download the [UltraVox v0.13.8 release](https://github.com/michael-berardi/ultravox/releases/tag/v0.13.8) and verify it against the SHA-256 file next to it. It is for Macs with Apple silicon.
+Download the [UltraVox v0.13.10 release](https://github.com/michael-berardi/ultravox/releases/tag/v0.13.10) and verify it against the SHA-256 file next to it. It is for Macs with Apple silicon.
 
-0.13.8 moves UltraVox to the bundle identifier `com.paretocybernetics.ultravox`. Earlier versions cannot install it through their built-in updater, so download it once by hand. On first launch it moves your settings, history, models and recordings forward, and macOS asks for each permission again.
+Since 0.13.8 UltraVox uses the bundle identifier `com.paretocybernetics.ultravox`. Versions before 0.13.8 cannot install it through their built-in updater, so download it once by hand. On first launch it moves your settings, history, models and recordings forward, and macOS asks for each permission again.
 
 Use `UltraVox-macos-arm64.pkg`, or `UltraVox-macos-arm64.zip` if you prefer to copy the app yourself. This release has no Windows or Linux download.
 
@@ -50,7 +50,7 @@ macOS packages are Developer ID signed, notarized by Apple, and staple-verified.
 ## Quick start
 
 1. Launch UltraVox and grant only the permissions needed for your workflow.
-2. Choose an English or multilingual model and let it download.
+2. Download English (Phonon-2). Windows and Linux also offer multilingual Whisper.
 3. Set a global shortcut in **Settings → Shortcut**.
 4. Press the shortcut, speak, then press it again to transcribe.
 5. With an active UltraVox Pro license, use **Meeting mode** for system audio plus microphone, or **Lecture mode** for system audio only.

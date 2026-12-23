@@ -43,6 +43,7 @@ import {
   type AppConfig,
   type ModelEntry,
 } from "../ipc";
+import { selectedModelId as resolveModelId } from "../lib/modelSelection";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 
 interface MainWindowProps {
@@ -181,7 +182,7 @@ export function MainWindow({
       setCatalog(visibleCatalog);
       setDownloaded(statuses);
       setModelError(
-        visibleCatalog.length === 2
+        visibleCatalog.some((model) => model.is_default)
           ? null
           : "The model catalog is incomplete. Restart UltraVox and try again.",
       );
@@ -633,9 +634,7 @@ export function MainWindow({
     }
   };
 
-  const selectedModelId = catalog.find((model) =>
-    model.id.includes(config?.model_language === "multilingual" ? "multilingual" : "-en"),
-  )?.id;
+  const selectedModelId = resolveModelId(catalog, config?.model_language);
   const selectLanguage = async (mode: "english" | "multilingual"): Promise<boolean> => {
     try {
       const current = configRef.current ?? config ?? (await getSettings());
@@ -643,7 +642,7 @@ export function MainWindow({
       const next: AppConfig = {
         ...current,
         selected_engine: usesWhisper ? "whisper" : "fluidaudio",
-        fluid_audio_model_version: mode === "english" ? "v2" : "v3",
+        fluid_audio_model_version: "v2",
         whisper_language: mode === "english" ? "en" : "auto",
         model_language: mode,
         onboarding_completed: true,
@@ -680,7 +679,7 @@ export function MainWindow({
   }, [preparingModelId]);
 
   const startModelDownload = async (model: ModelEntry) => {
-    const mode = model.id.includes("multilingual") ? "multilingual" : "english";
+    const mode = model.family === "whisper" ? "multilingual" : "english";
     if (!(await selectLanguage(mode))) return;
 
     setModelError(null);
@@ -798,7 +797,7 @@ export function MainWindow({
               <div className="model-choice" role="radiogroup" aria-label="Transcription model">
                 {catalog.map((model) => {
                   const mode =
-                    model.id.includes("multilingual") ? "multilingual" : "english";
+                    model.family === "whisper" ? "multilingual" : "english";
                   return (
                     <ModelCard
                       key={model.id}

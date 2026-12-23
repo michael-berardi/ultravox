@@ -7,7 +7,6 @@ VERIFY_PKG="$ROOT_DIR/Scripts/verify-pkg.sh"
 BUILD_PKG="$ROOT_DIR/Scripts/build-pkg.sh"
 PACKAGE_RELEASE="$ROOT_DIR/Scripts/package-release.sh"
 PACKAGE_ALL="$ROOT_DIR/Scripts/package-all.sh"
-PUBLISH_RELEASE="$ROOT_DIR/Scripts/publish-release.sh"
 EXPORT_OSS="$ROOT_DIR/Scripts/export-open-source.sh"
 EXPORT_MANIFEST="$ROOT_DIR/Scripts/open-source-exclude.txt"
 
@@ -27,7 +26,7 @@ assert_not_contains() {
   fi
 }
 
-for file in "$VERIFY_APP" "$VERIFY_PKG" "$BUILD_PKG" "$PACKAGE_RELEASE" "$PACKAGE_ALL" "$PUBLISH_RELEASE" "$EXPORT_OSS"; do
+for file in "$VERIFY_APP" "$VERIFY_PKG" "$BUILD_PKG" "$PACKAGE_RELEASE" "$PACKAGE_ALL" "$EXPORT_OSS"; do
   test -x "$file"
 done
 test -f "$EXPORT_MANIFEST"
@@ -95,13 +94,6 @@ assert_contains "$BUILD_PKG" 'PKG_PRODUCT="UltraVox"'
 assert_not_contains "$BUILD_PKG" 'UltraVox-Pro'
 assert_contains "$BUILD_PKG" 'UltraVox Light.app'
 assert_contains "$BUILD_PKG" 'UltraVox Pro.app'
-assert_contains "$PUBLISH_RELEASE" 'PUBLIC_REPO:-michael-berardi/ultravox'
-assert_contains "$PUBLISH_RELEASE" 'gh release upload'
-assert_contains "$PUBLISH_RELEASE" 'MIKE_APPROVED_PUBLIC_RELEASE'
-assert_contains "$PUBLISH_RELEASE" '--verify-tag --draft --latest=false'
-assert_contains "$PUBLISH_RELEASE" 'REVIEWED_SOURCE_COMMIT'
-assert_contains "$PUBLISH_RELEASE" 'verify_latest_bridge'
-assert_contains "$PUBLISH_RELEASE" 'Only v0.13.3 bridge activation may be latest=true'
 # 0.13.8 runs as the former bridge identity, so the 0.13.3 bridge guard is gone.
 assert_not_contains "$ROOT_DIR/apps/desktop/src-tauri/src/lib.rs" 'bridge_guard'
 if [[ -e "$ROOT_DIR/apps/desktop/src-tauri/src/bridge_guard.rs" ]]; then
@@ -111,7 +103,7 @@ fi
 assert_contains "$ROOT_DIR/apps/desktop/src-tauri/src/legacy_migration.rs" 'const IDENTIFIER_PREFIX: &str = "com.paretocybernetics.";'
 assert_not_contains "$ROOT_DIR/README.md" '/releases/latest'
 # Download links name the exact release tag, never legacy latest.
-assert_contains "$ROOT_DIR/README.md" '/releases/tag/v0.13.8'
+assert_contains "$ROOT_DIR/README.md" '/releases/tag/v0.13.10'
 # README Privacy is a short summary (<= 6 non-empty lines) linking PRIVACY.md,
 # which carries the detail; docs/updates.md no longer claims a long README section.
 privacy_lines="$(awk '/^## Privacy$/{f=1;next} /^## /{f=0} f && NF' "$ROOT_DIR/README.md" | wc -l | tr -d ' ')"
@@ -133,7 +125,7 @@ assert_not_contains "$ROOT_DIR/docs/updates.md" 'intentionally keeps a longer'
 # Update contract v1 (docs/updates.md): daily anonymous opt-out check, opt-in install.
 assert_contains "$ROOT_DIR/docs/updates.md" '<!-- update-contract: v1 -->'
 assert_contains "$ROOT_DIR/README.md" '(docs/updates.md)'
-assert_contains "$ROOT_DIR/CHANGELOG.md" '## 0.13.8'
+assert_contains "$ROOT_DIR/CHANGELOG.md" '## 0.13.10'
 assert_contains "$ROOT_DIR/apps/desktop/src-tauri/src/update.rs" 'const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;'
 assert_contains "$ROOT_DIR/apps/desktop/src-tauri/src/update.rs" 'const CHECK_TIMEOUT: Duration = Duration::from_secs(4);'
 assert_contains "$ROOT_DIR/apps/desktop/src-tauri/src/update.rs" 'const CHECK_USER_AGENT: &str = "ultravox-update-check";'
@@ -161,16 +153,10 @@ for carried in docs/updates.md PRIVACY.md CHANGELOG.md crates/ultravox-core/src/
   fi
 done
 assert_contains "$EXPORT_OSS" 'update-contract: v1'
-assert_contains "$PUBLISH_RELEASE" 'macos-arm64-recovery'
-assert_contains "$PUBLISH_RELEASE" 'Keep that endpoint pinned to v0.13.3'
-assert_contains "$PUBLISH_RELEASE" 'shasum -a 256 -c'
 assert_contains "$ROOT_DIR/apps/desktop/src-tauri/src/update.rs" '/releases?per_page=100'
 assert_contains "$ROOT_DIR/apps/desktop/src-tauri/src/update.rs" '/releases/download/{tag}'
 assert_not_contains "$ROOT_DIR/apps/desktop/src-tauri/src/update.rs" '/releases/latest/download'
 assert_not_contains "$ROOT_DIR/apps/desktop/src-tauri/src/update.rs" 'format!("{feed}/releases/latest")'
-assert_contains "$PUBLISH_RELEASE" 'refusing to overwrite immutable assets'
-assert_not_contains "$PUBLISH_RELEASE" '--clobber'
-assert_not_contains "$PUBLISH_RELEASE" 'ultravox-''light'
 assert_contains "$PACKAGE_ALL" 'Scripts/package-release.sh'
 assert_not_contains "$PACKAGE_ALL" 'ultravox-''light'
 assert_contains "$EXPORT_OSS" 'open-source-exclude.txt'
@@ -189,6 +175,10 @@ const tauri = JSON.parse(fs.readFileSync(path.join(root, 'apps/desktop/src-tauri
 const tauriDev = JSON.parse(fs.readFileSync(path.join(root, 'apps/desktop/src-tauri/tauri.dev.conf.json'), 'utf8'));
 const cargo = fs.readFileSync(path.join(root, 'apps/desktop/src-tauri/Cargo.toml'), 'utf8');
 const cargoVersion = cargo.match(/^version = "([^"]+)"$/m)?.[1];
+if (packageJson.scripts['release:publish']) throw new Error('private publisher exposed');
+if (!packageJson.scripts['test:all'].startsWith('pnpm --filter ultravox-desktop build && cargo test')) throw new Error('assets must build before Rust tests');
+const bridge = fs.readFileSync(path.join(root, 'crates/ultravox-macos-bridge/build.rs'), 'utf8');
+if (!bridge.includes('env::var("NUM_JOBS")') || !bridge.includes('.arg("-j")\n        .arg(&jobs)')) throw new Error('Swift must inherit Cargo job bound');
 const version = packageJson.version;
 if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error(`invalid release version ${version}`);
 if (desktopJson.version !== version || tauri.version !== version || cargoVersion !== version) {

@@ -2,7 +2,7 @@
 
 UltraVox turns speech into text on your own computer. Dictate into other apps, or transcribe a recording, without uploading your voice.
 
-[Website](https://paretocybernetics.com/projects/ultravox/) · [Download](https://github.com/michael-berardi/ultravox/releases/tag/v0.13.8) · [Guide](docs/guide.md) · [Changelog](CHANGELOG.md)
+[Website](https://paretocybernetics.com/projects/ultravox/) · [Download](https://github.com/michael-berardi/ultravox/releases/tag/v0.13.10) · [Guide](docs/guide.md) · [Changelog](CHANGELOG.md)
 
 <p align="center">
   <img src="docs/recorder.png" alt="The UltraVox recording panel" width="360">
@@ -12,7 +12,7 @@ Use it for the things you would not send to someone else's server: a private mes
 
 ## Install
 
-You need macOS 14 or newer on Apple silicon. Download the installer, `UltraVox-macos-arm64.pkg`, from [UltraVox 0.13.8](https://github.com/michael-berardi/ultravox/releases/tag/v0.13.8) and open it. It is signed and checked by Apple.
+You need macOS 14 or newer on Apple silicon. Download the installer, `UltraVox-macos-arm64.pkg`, from [UltraVox 0.13.10](https://github.com/michael-berardi/ultravox/releases/tag/v0.13.10) and open it. It is signed and checked by Apple.
 
 If you have version 0.13.7 or older, download this version by hand once. Your settings, history, models and recordings move over, and macOS asks for permissions again. [Moving from an older version](docs/guide.md#install)
 
@@ -21,7 +21,7 @@ This release has no Windows or Linux download. You can [build UltraVox yourself]
 ## First use
 
 1. Open UltraVox and allow the microphone and Accessibility. macOS needs the second one so that UltraVox can type into other apps.
-2. Download a speech model: English, or the one for several languages.
+2. Download the English speech model.
 3. Choose a shortcut in **Settings → Shortcut**.
 4. Press the shortcut, speak, and press it again. The text appears where you were typing. If it does not, paste it from the clipboard.
 

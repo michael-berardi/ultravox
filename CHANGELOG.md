@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.13.10 (2026-12-22)
+
+- The Mac app is notarized by Apple again. The 0.13.9 download was not, so macOS refused to open it.
+- Updating inside the app works again from 0.13.8. The 0.13.9 release lacked the checksum file the updater needs, so 0.13.8 never offered it. If you installed 0.13.9 by hand, this version is offered to you as well.
+- The installer package is back, and the source of 0.13.9 and this version is published. Nothing else changed in the app.
+
+## 0.13.9 (2026-12-20)
+
+- On macOS, English (Phonon-2) is now the only transcription model. Existing multilingual selections switch to English. If Phonon-2 is not already installed, download it in the app.
+- Windows and Linux still offer multilingual Whisper.
+
 ## 0.13.8 (2026-11-30)
 
 ### Identity

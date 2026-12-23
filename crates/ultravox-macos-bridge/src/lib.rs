@@ -2,12 +2,12 @@
 //!
 //! This crate exposes macOS-only platform capabilities (AX caret positioning,
 //! CGEvent paste, modifier-only hotkey taps, nonactivating indicator windows,
-//! and FluidAudio / CoreML transcription) to Rust via a small Swift static
+//! and FluidAudio speech synthesis) to Rust via a small Swift static
 //! library. The corresponding Swift source lives in
 //! `native/UltraVoxMacOSBridge/Sources/UltraVoxMacOSBridge`.
 //!
 //! Native calls use explicit success values so the desktop shell can surface
-//! permission, shortcut-registration, insertion, and transcription failures.
+//! permission, shortcut-registration, insertion, and synthesis failures.
 //!
 //! License: MIT (see /LICENSE in the repository root)
 
@@ -68,26 +68,6 @@ extern "C" {
     fn ultravox_macos_bridge_show_indicator(x: c_double, y: c_double) -> c_int;
     fn ultravox_macos_bridge_set_indicator_state(state: *const c_char) -> c_int;
     fn ultravox_macos_bridge_hide_indicator() -> c_int;
-
-    fn ultravox_macos_bridge_transcribe_file(path: *const c_char, text: *mut *mut c_char) -> c_int;
-    fn ultravox_macos_bridge_transcribe_file_with_version(
-        path: *const c_char,
-        version: *const c_char,
-        recording_id: *const c_char,
-        directory: *const c_char,
-        text: *mut *mut c_char,
-    ) -> c_int;
-    fn ultravox_macos_bridge_cancel_transcription(recording_id: *const c_char) -> c_int;
-    fn ultravox_macos_bridge_prepare_model(
-        version: *const c_char,
-        directory: *const c_char,
-    ) -> c_int;
-    fn ultravox_macos_bridge_is_model_downloaded(
-        version: *const c_char,
-        directory: *const c_char,
-    ) -> c_int;
-    fn ultravox_macos_bridge_get_model_progress(version: *const c_char) -> c_double;
-
 }
 
 /// Returns the bridge version string.
@@ -427,121 +407,6 @@ pub fn hide_indicator() -> i32 {
     unsafe { ultravox_macos_bridge_hide_indicator() }
 }
 
-/// Transcribes the audio file at `path` using the configured engine.
-///
-/// On macOS this routes to the native Swift bridge and loads the FluidAudio
-/// English v2 model by default. If FluidAudio integration is not available,
-/// the call returns an error so callers do not receive fake text.
-pub fn transcribe_file(path: &str) -> Result<String, ()> {
-    transcribe_file_with_version(path, "v2")
-}
-
-/// Transcribes the audio file at `path` using the specified FluidAudio model
-/// version. `version` should be `"v2"` (English) or `"v3"` (multilingual).
-pub fn transcribe_file_with_version(path: &str, version: &str) -> Result<String, ()> {
-    transcribe_file_with_version_for_recording(path, version, "")
-}
-
-/// Transcribes the audio file at `path` using the specified FluidAudio model
-/// version, associating the work with a recording identity. The recording_id
-/// lets the caller cancel this specific transcription later via
-/// [`cancel_transcription`].
-pub fn transcribe_file_with_version_for_recording(
-    path: &str,
-    version: &str,
-    recording_id: &str,
-) -> Result<String, ()> {
-    transcribe_file_with_version_for_recording_in_directory(path, version, recording_id, None)
-}
-
-/// Transcribes a recording with models loaded from the configured directory.
-/// Passing `None` uses FluidAudio's standard cache directory.
-pub fn transcribe_file_with_version_for_recording_in_directory(
-    path: &str,
-    version: &str,
-    recording_id: &str,
-    directory: Option<&std::path::Path>,
-) -> Result<String, ()> {
-    unsafe {
-        let cstr = CString::new(path).map_err(|_| ())?;
-        let version_cstr = CString::new(version).map_err(|_| ())?;
-        let recording_id_cstr = CString::new(recording_id).map_err(|_| ())?;
-        let directory_cstr =
-            directory.and_then(|path| CString::new(path.to_string_lossy().as_bytes()).ok());
-        let mut text: *mut c_char = std::ptr::null_mut();
-        let success = ultravox_macos_bridge_transcribe_file_with_version(
-            cstr.as_ptr(),
-            version_cstr.as_ptr(),
-            recording_id_cstr.as_ptr(),
-            directory_cstr
-                .as_ref()
-                .map_or(std::ptr::null(), |path| path.as_ptr()),
-            &mut text,
-        );
-        let result = c_char_to_string(text);
-        ultravox_macos_bridge_free_string(text);
-        if success != 0 {
-            Ok(result)
-        } else {
-            Err(())
-        }
-    }
-}
-
-/// Cancels the active FluidAudio transcription for the given recording identity.
-/// Returns `true` when a matching in-flight transcription was found and cancelled.
-/// The shared engine will never cancel a different recording.
-pub fn cancel_transcription(recording_id: &str) -> bool {
-    unsafe {
-        match CString::new(recording_id) {
-            Ok(cstr) => ultravox_macos_bridge_cancel_transcription(cstr.as_ptr()) != 0,
-            Err(_) => false,
-        }
-    }
-}
-
-/// Downloads and loads the FluidAudio model for the given version.
-/// Returns `true` when the model is ready to use.
-pub fn prepare_model(version: &str, directory: Option<&std::path::Path>) -> bool {
-    let Ok(version) = CString::new(version) else {
-        return false;
-    };
-    let directory = directory.and_then(|path| CString::new(path.to_string_lossy().as_bytes()).ok());
-    unsafe {
-        ultravox_macos_bridge_prepare_model(
-            version.as_ptr(),
-            directory
-                .as_ref()
-                .map_or(std::ptr::null(), |path| path.as_ptr()),
-        ) != 0
-    }
-}
-
-/// Returns `true` if the FluidAudio model is already downloaded.
-pub fn is_model_downloaded(version: &str, directory: Option<&std::path::Path>) -> bool {
-    let Ok(version) = CString::new(version) else {
-        return false;
-    };
-    let directory = directory.and_then(|path| CString::new(path.to_string_lossy().as_bytes()).ok());
-    unsafe {
-        ultravox_macos_bridge_is_model_downloaded(
-            version.as_ptr(),
-            directory
-                .as_ref()
-                .map_or(std::ptr::null(), |path| path.as_ptr()),
-        ) != 0
-    }
-}
-
-/// Returns the latest native model preparation progress in [0, 1].
-pub fn model_progress(version: &str) -> f64 {
-    unsafe {
-        CString::new(version)
-            .map(|value| ultravox_macos_bridge_get_model_progress(value.as_ptr()))
-            .unwrap_or(0.0)
-    }
-}
-
 fn take_bridge_string(ptr: *mut c_char) -> String {
     if ptr.is_null() {
         return String::new();
@@ -646,12 +511,6 @@ mod tests {
         );
         let stopped = stop_key_combination_hotkey();
         assert!(stopped >= 0);
-    }
-
-    #[test]
-    fn test_transcribe_missing_file_fails() {
-        let result = transcribe_file("/this/path/does/not/exist.wav");
-        assert!(result.is_err(), "missing file should fail validation");
     }
 }
 
