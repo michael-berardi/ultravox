@@ -6,17 +6,17 @@
 #   Scripts/export-open-source.sh --verify <dest-dir> leak gate only
 #
 # The export copies tracked files (git ls-files) and then:
-#   - drops the Pro module roots (apps/desktop/src-tauri/src/pro/ and
+#   - drops the Pro module roots (clack/app/src/pro/ and
 #     apps/desktop/src/pro/), the release/ artifacts, and every path listed in
 #     Scripts/open-source-exclude.txt (override with EXPORT_MANIFEST);
-#   - removes the Pro feature lines (ultravox-pro, pro-dev-unlock,
-#     voice-studio) from every Cargo manifest;
+#   - removes the Pro feature lines (ultravox-pro) from every clack.toml, and
+#     the line that names the Voice Studio core file;
 #   - hard-wires the @pro frontend alias to src/pro-stub.
 #
 # The export refuses a non-empty destination and is repeatable into an empty
 # one. It finishes with a carry gate (the update contract v1 docs and the
 # privacy hardening must be present: docs/updates.md with
-# `<!-- update-contract: v1 -->`, CHANGELOG.md, private_fs.rs and the gated
+# `<!-- update-contract: v1 -->`, CHANGELOG.md, private_fs.clack and the gated
 # update check) and a leak gate that fails the export on any excluded path
 # still present, an ungated Pro module declaration, private admin endpoints or
 # flags, access-key literals carrying key material, dev vars files, private key
@@ -58,7 +58,7 @@ fi
 is_excluded() {
   local rel="$1" entry
   case "$rel" in
-    apps/desktop/src-tauri/src/pro|apps/desktop/src-tauri/src/pro/*) return 0 ;;
+    clack/app/src/pro|clack/app/src/pro/*) return 0 ;;
     apps/desktop/src/pro|apps/desktop/src/pro/*) return 0 ;;
     release|release/*) return 0 ;;
   esac
@@ -98,7 +98,7 @@ import re
 import sys
 
 dest = sys.argv[1]
-FEATURES = ("ultravox-pro", "pro-dev-unlock", "voice-studio")
+FEATURES = ("ultravox-pro",)
 ALIAS_CONFIG = re.compile(r"^(vite\.config\..*|tsconfig[^/]*\.json)$")
 
 
@@ -148,17 +148,24 @@ for root, dirs, names in os.walk(dest):
     dirs[:] = [d for d in dirs if d != ".git"]
     for name in names:
         path = os.path.join(root, name)
-        if name == "Cargo.toml":
+        if name == "clack.toml":
             text = open(path, encoding="utf-8").read()
             rewritten = strip_feature_lines(text)
         elif ALIAS_CONFIG.match(name):
             text = open(path, encoding="utf-8").read()
             rewritten = hardwire_alias(text)
+        elif os.path.relpath(path, dest) == "clack/core/src/lib.clack":
+            text = open(path, encoding="utf-8").read()
+            rewritten = re.sub(r"(?:^//[^\n]*\n)*^pub mod voice_studio;\n", "", text, flags=re.M)
         else:
             continue
         if rewritten != text:
             open(path, "w", encoding="utf-8").write(rewritten)
 PY
+  # The dispatcher names where each command is, and Pro's are in the stub now.
+  if [[ -f "$DEST/clack/tools/commands.py" ]]; then
+    python3 -I -B "$DEST/clack/tools/commands.py" "$DEST/clack/app" >/dev/null
+  fi
 fi
 
 python3 - "$DEST" "$MANIFEST" "$MODE" <<'PY'
@@ -173,7 +180,7 @@ manifest = sys.argv[2]
 mode = sys.argv[3]
 
 BUILTIN_EXCLUDED = [
-    "apps/desktop/src-tauri/src/pro",
+    "clack/app/src/pro",
     "apps/desktop/src/pro",
     "release",
 ]
@@ -214,15 +221,15 @@ for rel in BUILTIN_EXCLUDED + manifest_paths():
         errors.append("excluded path present in export: %s" % rel)
 
 # Carry gate: the public tree must keep the update contract and privacy work.
-# It applies to every export and to `--verify` of a source tree (Cargo.toml at
+# It applies to every export and to `--verify` of a source tree (package.json at
 # its root), not to `--verify` of loose files such as release notes.
-carry_gate = mode == "export" or os.path.isfile(os.path.join(dest, "Cargo.toml"))
+carry_gate = mode == "export" or os.path.isfile(os.path.join(dest, "package.json"))
 REQUIRED = {
     "docs/updates.md": "<!-" + "- update-contract: v1 -->",
     "PRIVACY.md": "# Privacy",
     "CHANGELOG.md": "## ",
-    "crates/ultravox-core/src/private_fs.rs": "pub fn protect_dir",
-    "apps/desktop/src-tauri/src/update.rs": "pub async fn gated_check(",
+    "clack/core/src/private_fs.clack": "pub fn protect_dir",
+    "clack/app/src/update.clack": "pub async fn gated_check(",
 }
 for rel, needle in (REQUIRED.items() if carry_gate else ()):
     path = os.path.join(dest, rel)

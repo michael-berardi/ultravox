@@ -1,0 +1,1155 @@
+//! `Url` with the names of the url crate and the rules of the WHATWG URL standard.
+extern "C" {
+    // c/idna.c
+    #[axiom]
+    fn clk_rq_idna(name: &str, out: &mut String) -> bool;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ParseError {
+    EmptyHost,
+    IdnaError,
+    InvalidPort,
+    InvalidIpv4Address,
+    InvalidIpv6Address,
+    InvalidDomainCharacter,
+    RelativeUrlWithoutBase,
+    RelativeUrlWithCannotBeABaseBase,
+    SetHostOnCannotBeABaseUrl,
+}
+
+fn words(e: &ParseError) -> &'static str {
+    match e {
+        ParseError::EmptyHost => "empty host",
+        ParseError::IdnaError => "invalid international domain name",
+        ParseError::InvalidPort => "invalid port number",
+        ParseError::InvalidIpv4Address => "invalid IPv4 address",
+        ParseError::InvalidIpv6Address => "invalid IPv6 address",
+        ParseError::InvalidDomainCharacter => "invalid domain character",
+        ParseError::RelativeUrlWithoutBase => "relative URL without a base",
+        ParseError::RelativeUrlWithCannotBeABaseBase => "relative URL with a cannot-be-a-base base",
+        ParseError::SetHostOnCannotBeABaseUrl => "a cannot-be-a-base URL doesn’t have a host to set",
+    }
+}
+
+impl std::fmt::Display for ParseError {
+    pub fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", words(self)) }
+}
+
+// ---- percent encoding ----
+
+const FRAGMENT: &str = " \"<>`";
+const QUERY: &str = " \"#<>";
+const SPECIAL_QUERY: &str = " \"#<>'";
+const PATH: &str = " \"#<>?`{}";
+const SEGMENT: &str = " \"#<>?`{}/%";
+const SPECIAL_SEGMENT: &str = " \"#<>?`{}/%\\";
+const USERINFO: &str = " \"#<>?`{}/:;=@[\\]^|";
+
+fn hex_digit(n: u32) -> char {
+    if n < 10 { ('0' as u32 + n) as u8 as char } else { ('A' as u32 + n - 10) as u8 as char }
+}
+
+fn push_escaped(out: &mut String, b: u8) {
+    out.push('%');
+    out.push(hex_digit((b as u32) >> 4));
+    out.push(hex_digit((b as u32) & 15));
+}
+
+/// Controls and what is not ASCII are always encoded, and so is what `set` names.
+fn push_encoded(out: &mut String, c: char, set: &str) {
+    let n = c as u32;
+    if n > 0x1f && n < 0x7f && !set.contains(c) {
+        out.push(c);
+        return;
+    }
+    for b in c.to_string().as_bytes() {
+        push_escaped(out, *b);
+    }
+}
+
+fn encoded(text: &[char], set: &str) -> String {
+    let mut out = String::new();
+    for c in text {
+        push_encoded(&mut out, *c, set);
+    }
+    out
+}
+
+fn hex_value(b: u8) -> Option<u8> {
+    if b >= b'0' && b <= b'9' {
+        Some(b - b'0')
+    } else if b >= b'a' && b <= b'f' {
+        Some(b - b'a' + 10)
+    } else if b >= b'A' && b <= b'F' {
+        Some(b - b'A' + 10)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn percent_decoded(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let high = hex_value(bytes[i + 1]);
+            let low = hex_value(bytes[i + 2]);
+            if let (Some(h), Some(l)) = (high, low) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+/// One name or value of `a=1&b=x+y`.
+pub(crate) fn form_encoded(text: &str) -> String {
+    let mut out = String::new();
+    for b in text.as_bytes() {
+        let c = *b as char;
+        if *b < 128 && (c.is_ascii_alphanumeric() || c == '*' || c == '-' || c == '.' || c == '_') {
+            out.push(c);
+        } else if c == ' ' {
+            out.push('+');
+        } else {
+            push_escaped(&mut out, *b);
+        }
+    }
+    out
+}
+
+fn form_decoded(text: &str) -> String {
+    String::from_utf8_lossy(&percent_decoded(&text.replace("+", " "))).to_string()
+}
+
+// ---- hosts ----
+
+const NO_HOST: i64 = 0;
+const DOMAIN: i64 = 1;
+const IPV4: i64 = 2;
+const IPV6: i64 = 3;
+
+struct HostText {
+    kind: i64,
+    text: String,
+}
+
+fn is_special(scheme: &str) -> bool {
+    default_port(scheme).is_some() || scheme == "file"
+}
+
+fn default_port(scheme: &str) -> Option<u16> {
+    match scheme {
+        "http" | "ws" => Some(80),
+        "https" | "wss" => Some(443),
+        "ftp" => Some(21),
+        _ => None,
+    }
+}
+
+fn forbidden_in_host(c: char) -> bool {
+    "\0\t\n\r #/:<>?@[\\]^|".contains(c)
+}
+
+fn forbidden_in_domain(c: char) -> bool {
+    forbidden_in_host(c) || (c as u32) < 0x20 || c == '%' || (c as u32) == 0x7f
+}
+
+fn all_digits(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| c.is_ascii_digit())
+}
+
+/// A part of an IPv4 address: decimal, or octal after `0`, or hexadecimal after `0x`. What is too large for one stays too large.
+fn ipv4_number(part: &str) -> Option<u64> {
+    if part.is_empty() {
+        return None;
+    }
+    let mut radix: u64 = 10;
+    let mut digits = part.to_string();
+    if part.starts_with("0x") || part.starts_with("0X") {
+        radix = 16;
+        digits = part[2..].to_string();
+    } else if part.len() > 1 && part.starts_with("0") {
+        radix = 8;
+        digits = part[1..].to_string();
+    }
+    let mut n: u64 = 0;
+    for b in digits.as_bytes() {
+        let d = match hex_value(*b) {
+            Some(v) => v as u64,
+            None => return None,
+        };
+        if d >= radix {
+            return None;
+        }
+        if n <= 0xffffffff {
+            n = n * radix + d;
+        }
+    }
+    Some(n)
+}
+
+fn ends_in_number(host: &str) -> bool {
+    let mut parts: Vec<String> = host.split(".").map(|p| p.to_string()).collect();
+    if parts[parts.len() - 1].is_empty() {
+        if parts.len() == 1 {
+            return false;
+        }
+        parts.pop();
+    }
+    let last = parts[parts.len() - 1].clone();
+    all_digits(&last) || ipv4_number(&last).is_some()
+}
+
+fn parse_ipv4(host: &str) -> Result<String, ParseError> {
+    let mut parts: Vec<String> = host.split(".").map(|p| p.to_string()).collect();
+    if parts.len() > 1 && parts[parts.len() - 1].is_empty() {
+        parts.pop();
+    }
+    if parts.len() > 4 {
+        return Err(ParseError::InvalidIpv4Address);
+    }
+    let mut address: u64 = 0;
+    let count = parts.len();
+    for i in 0..count {
+        let n = match ipv4_number(&parts[i]) {
+            Some(n) => n,
+            None => return Err(ParseError::InvalidIpv4Address),
+        };
+        if i + 1 < count {
+            if n > 255 {
+                return Err(ParseError::InvalidIpv4Address);
+            }
+            address = address * 256 + n;
+        } else {
+            let mut room: u64 = 1;
+            for _ in i..4 {
+                room *= 256;
+            }
+            if n >= room {
+                return Err(ParseError::InvalidIpv4Address);
+            }
+            address = address * room + n;
+        }
+    }
+    Ok(format!("{}.{}.{}.{}", address >> 24, (address >> 16) & 255, (address >> 8) & 255, address & 255))
+}
+
+fn parse_ipv6(text: &[char]) -> Result<String, ParseError> {
+    let bad = Err(ParseError::InvalidIpv6Address);
+    let mut address: Vec<u32> = vec![0; 8];
+    let mut piece: usize = 0;
+    let mut compress: Option<usize> = None;
+    let n = text.len();
+    let mut i: usize = 0;
+    if n > 0 && text[0] == ':' {
+        if n < 2 || text[1] != ':' {
+            return bad;
+        }
+        i = 2;
+        piece = 1;
+        compress = Some(1);
+    }
+    while i < n {
+        if piece == 8 {
+            return bad;
+        }
+        if text[i] == ':' {
+            if compress.is_some() {
+                return bad;
+            }
+            i += 1;
+            piece += 1;
+            compress = Some(piece);
+            continue;
+        }
+        let mut value: u32 = 0;
+        let mut length: usize = 0;
+        while length < 4 && i < n && text[i].is_ascii_hexdigit() {
+            value = value * 16 + text[i].to_digit(16).unwrap_or(0);
+            i += 1;
+            length += 1;
+        }
+        if i < n && text[i] == '.' {
+            if length == 0 {
+                return bad;
+            }
+            i -= length;
+            if piece > 6 {
+                return bad;
+            }
+            let mut seen: usize = 0;
+            while i < n {
+                if seen > 0 {
+                    if text[i] == '.' && seen < 4 {
+                        i += 1;
+                    } else {
+                        return bad;
+                    }
+                }
+                if i >= n || !text[i].is_ascii_digit() {
+                    return bad;
+                }
+                let mut part: Option<u32> = None;
+                while i < n && text[i].is_ascii_digit() {
+                    let d = text[i].to_digit(10).unwrap_or(0);
+                    let next = match part {
+                        None => d,
+                        Some(0) => return bad,
+                        Some(p) => p * 10 + d,
+                    };
+                    if next > 255 {
+                        return bad;
+                    }
+                    part = Some(next);
+                    i += 1;
+                }
+                address[piece] = address[piece] * 256 + part.unwrap_or(0);
+                seen += 1;
+                if seen == 2 || seen == 4 {
+                    piece += 1;
+                }
+            }
+            if seen != 4 {
+                return bad;
+            }
+            break;
+        }
+        if i < n && text[i] == ':' {
+            i += 1;
+            if i >= n {
+                return bad;
+            }
+        } else if i < n {
+            return bad;
+        }
+        address[piece] = value;
+        piece += 1;
+    }
+    match compress {
+        Some(at) => {
+            let mut swaps = piece - at;
+            piece = 7;
+            while piece != 0 && swaps > 0 {
+                let other = at + swaps - 1;
+                let kept = address[other];
+                address[other] = address[piece];
+                address[piece] = kept;
+                piece -= 1;
+                swaps -= 1;
+            }
+        }
+        None => {
+            if piece != 8 {
+                return bad;
+            }
+        }
+    }
+    Ok(show_ipv6(&address))
+}
+
+/// The longest run of two or more zeros becomes `::`.
+fn show_ipv6(address: &Vec<u32>) -> String {
+    let mut best: usize = 8;
+    let mut best_len: usize = 1;
+    let mut i: usize = 0;
+    while i < 8 {
+        let mut j = i;
+        while j < 8 && address[j] == 0 {
+            j += 1;
+        }
+        if j - i > best_len {
+            best = i;
+            best_len = j - i;
+        }
+        i = j + 1;
+    }
+    let mut out = "[".to_string();
+    i = 0;
+    while i < 8 {
+        if i == best {
+            out.push_str(if i == 0 { "::" } else { ":" });
+            i += best_len;
+            continue;
+        }
+        out.push_str(&format!("{:x}", address[i]));
+        if i < 7 {
+            out.push(':');
+        }
+        i += 1;
+    }
+    out.push(']');
+    out
+}
+
+fn parse_host(text: &[char], special: bool) -> Result<HostText, ParseError> {
+    if !text.is_empty() && text[0] == '[' {
+        if text[text.len() - 1] != ']' {
+            return Err(ParseError::InvalidIpv6Address);
+        }
+        return Ok(HostText { kind: IPV6, text: parse_ipv6(&text[1..text.len() - 1])? });
+    }
+    if !special {
+        for c in text {
+            if forbidden_in_host(*c) {
+                return Err(ParseError::InvalidDomainCharacter);
+            }
+        }
+        return Ok(HostText { kind: DOMAIN, text: encoded(text, "") });
+    }
+    let plain: String = text.iter().collect();
+    let name = String::from_utf8_lossy(&percent_decoded(&plain)).to_string();
+    let lower = name.to_ascii_lowercase();
+    let mut ascii = String::new();
+    if lower.is_ascii() && !lower.contains("xn--") {
+        ascii = lower;
+    } else if !unsafe { clk_rq_idna(&name, &mut ascii) } {
+        return Err(ParseError::IdnaError);
+    }
+    if ascii.is_empty() {
+        return Err(ParseError::EmptyHost);
+    }
+    if ascii.chars().any(|c| forbidden_in_domain(c)) {
+        return Err(ParseError::IdnaError);
+    }
+    if ends_in_number(&ascii) {
+        return Ok(HostText { kind: IPV4, text: parse_ipv4(&ascii)? });
+    }
+    Ok(HostText { kind: DOMAIN, text: ascii })
+}
+
+// ---- Url ----
+
+pub struct Url {
+    text: String,
+    scheme: String,
+    username: String,
+    password: String,
+    host: String,
+    host_kind: i64,
+    port: Option<u16>,
+    path: String,
+    opaque: bool,
+    query: Option<String>,
+    fragment: Option<String>,
+}
+
+fn blank(scheme: &str) -> Url {
+    Url {
+        text: String::new(),
+        scheme: scheme.to_string(),
+        username: String::new(),
+        password: String::new(),
+        host: String::new(),
+        host_kind: NO_HOST,
+        port: None,
+        path: String::new(),
+        opaque: false,
+        query: None,
+        fragment: None,
+    }
+}
+
+fn is_drive(text: &str, normal: bool) -> bool {
+    let c: Vec<char> = text.chars().collect();
+    c.len() == 2 && c[0].is_ascii_alphabetic() && (c[1] == ':' || (!normal && c[1] == '|'))
+}
+
+/// `C:` or `C|`, and then nothing or one of `/\?#`.
+fn starts_with_drive(text: &[char]) -> bool {
+    text.len() >= 2 && text[0].is_ascii_alphabetic() && (text[1] == ':' || text[1] == '|') && (text.len() == 2 || "/\\?#".contains(text[2]))
+}
+
+fn dots(segment: &str) -> usize {
+    match segment.to_ascii_lowercase().replace("%2e", ".").as_str() {
+        "." => 1,
+        ".." => 2,
+        _ => 0,
+    }
+}
+
+fn segments_of(path: &str) -> Vec<String> {
+    if path.is_empty() {
+        return Vec::new();
+    }
+    path[1..].split("/").map(|s| s.to_string()).collect()
+}
+
+fn joined(segments: &Vec<String>) -> String {
+    let mut out = String::new();
+    for s in segments.iter() {
+        out.push('/');
+        out.push_str(s);
+    }
+    out
+}
+
+fn shorten(segments: &mut Vec<String>, file: bool) {
+    if file && segments.len() == 1 && is_drive(&segments[0], true) {
+        return;
+    }
+    segments.pop();
+}
+
+/// Adds the path in `text` to `segments`. `text` has no `?` or `#` that ends it.
+fn add_path(segments: &mut Vec<String>, text: &[char], scheme: &str) {
+    let special = is_special(scheme);
+    let file = scheme == "file";
+    let mut segment = String::new();
+    let mut i: usize = 0;
+    loop {
+        let end = i >= text.len();
+        let slash = !end && (text[i] == '/' || (special && text[i] == '\\'));
+        if !end && !slash {
+            push_encoded(&mut segment, text[i], PATH);
+            i += 1;
+            continue;
+        }
+        let n = dots(&segment);
+        if n == 2 {
+            shorten(segments, file);
+        }
+        if n > 0 {
+            if !slash {
+                segments.push(String::new());
+            }
+        } else {
+            if file && segments.is_empty() && is_drive(&segment, false) {
+                segment = format!("{}:", &segment[..1]);
+            }
+            segments.push(segment.clone());
+        }
+        segment = String::new();
+        if end {
+            return;
+        }
+        i += 1;
+    }
+}
+
+fn position(text: &[char], from: usize, any: &str) -> usize {
+    let mut i = from;
+    while i < text.len() && !any.contains(text[i]) {
+        i += 1;
+    }
+    i
+}
+
+impl Url {
+    pub fn parse(input: &str) -> Result<Url, ParseError> { parse_with(input, None) }
+
+    /// `input` as a link on the page `self`.
+    pub fn join(&self, input: &str) -> Result<Url, ParseError> { parse_with(input, Some(self)) }
+
+    fn seal(&mut self) {
+        let mut t = format!("{}:", self.scheme);
+        if self.host_kind != NO_HOST {
+            t.push_str("//");
+            if !self.username.is_empty() || !self.password.is_empty() {
+                t.push_str(&self.username);
+                if !self.password.is_empty() {
+                    t.push(':');
+                    t.push_str(&self.password);
+                }
+                t.push('@');
+            }
+            t.push_str(&self.host);
+            if let Some(port) = self.port {
+                t.push_str(&format!(":{}", port));
+            }
+        } else if self.scheme == "file" {
+            t.push_str("//");
+        } else if !self.opaque && self.path.starts_with("//") {
+            t.push_str("/.");
+        }
+        t.push_str(&self.path);
+        if let Some(query) = &self.query {
+            t.push('?');
+            t.push_str(query);
+        }
+        if let Some(fragment) = &self.fragment {
+            t.push('#');
+            t.push_str(fragment);
+        }
+        self.text = t;
+    }
+
+    /// From a `?`, a `#` or the end.
+    fn read_tail(&mut self, text: &[char], from: usize) {
+        let hash = position(text, from, "#");
+        if from < hash {
+            self.query = Some(encoded(&text[from + 1..hash], if is_special(&self.scheme) { SPECIAL_QUERY } else { QUERY }));
+        }
+        if hash < text.len() {
+            self.fragment = Some(encoded(&text[hash + 1..], FRAGMENT));
+        }
+    }
+
+    fn read_path(&mut self, segments: Vec<String>, text: &[char], from: usize) {
+        let mut all = segments;
+        let end = position(text, from, "?#");
+        let mut start = from;
+        if start < end && (text[start] == '/' || (text[start] == '\\' && is_special(&self.scheme))) {
+            start += 1;
+        }
+        if start > from || end > from || is_special(&self.scheme) {
+            add_path(&mut all, &text[start..end], &self.scheme);
+        }
+        self.path = joined(&all);
+        self.read_tail(text, end);
+    }
+
+    fn read_authority(&mut self, text: &[char], from: usize) -> Result<(), ParseError> {
+        let special = is_special(&self.scheme);
+        let end = position(text, from, if special { "/\\?#" } else { "/?#" });
+        let mut at = from;
+        let mut i = end;
+        while i > from {
+            i -= 1;
+            if text[i] == '@' {
+                let colon = position(&text[from..i], 0, ":") + from;
+                self.username = encoded(&text[from..colon], USERINFO);
+                if colon < i {
+                    self.password = encoded(&text[colon + 1..i], USERINFO);
+                }
+                at = i + 1;
+                if at == end {
+                    return Err(ParseError::EmptyHost);
+                }
+                break;
+            }
+        }
+        let mut colon = at;
+        let mut inside = false;
+        while colon < end && (inside || text[colon] != ':') {
+            if text[colon] == '[' {
+                inside = true;
+            } else if text[colon] == ']' {
+                inside = false;
+            }
+            colon += 1;
+        }
+        if colon == at && (special || colon < end) {
+            return Err(ParseError::EmptyHost);
+        }
+        let host = parse_host(&text[at..colon], special)?;
+        self.host = host.text;
+        self.host_kind = host.kind;
+        if colon < end {
+            let mut port: u32 = 0;
+            for c in &text[colon + 1..end] {
+                if !c.is_ascii_digit() {
+                    return Err(ParseError::InvalidPort);
+                }
+                port = port * 10 + c.to_digit(10).unwrap_or(0);
+                if port > 65535 {
+                    return Err(ParseError::InvalidPort);
+                }
+            }
+            if colon + 1 < end && default_port(&self.scheme) != Some(port as u16) {
+                self.port = Some(port as u16);
+            }
+        }
+        self.read_path(Vec::new(), text, end);
+        Ok(())
+    }
+
+    fn copy_authority(&mut self, base: &Url) {
+        self.username = base.username.clone();
+        self.password = base.password.clone();
+        self.host = base.host.clone();
+        self.host_kind = base.host_kind;
+        self.port = base.port;
+    }
+
+    fn read_file(&mut self, text: &[char], from: usize, base: Option<&Url>) -> Result<(), ParseError> {
+        let rest = &text[from..];
+        let slash = |i: usize| i < rest.len() && (rest[i] == '/' || rest[i] == '\\');
+        if slash(0) && slash(1) {
+            let end = position(rest, 2, "/\\?#");
+            let name: String = rest[2..end].iter().collect();
+            if is_drive(&name, false) {
+                self.read_path(Vec::new(), rest, 2);
+                return Ok(());
+            }
+            if !name.is_empty() {
+                let host = parse_host(&rest[2..end], true)?;
+                if host.text != "localhost" {
+                    self.host = host.text;
+                    self.host_kind = host.kind;
+                }
+            }
+            self.read_path(Vec::new(), rest, end);
+            return Ok(());
+        }
+        let mut segments: Vec<String> = Vec::new();
+        if let Some(b) = base {
+            self.host = b.host.clone();
+            self.host_kind = b.host_kind;
+            segments = segments_of(&b.path);
+        }
+        if slash(0) {
+            let keep = !segments.is_empty() && is_drive(&segments[0], true) && !starts_with_drive(&rest[1..]);
+            let mut first: Vec<String> = Vec::new();
+            if keep {
+                first.push(segments[0].clone());
+            }
+            self.read_path(first, rest, 0);
+            return Ok(());
+        }
+        self.read_relative(segments, rest, base);
+        Ok(())
+    }
+
+    /// No scheme, host or leading slash: what it leaves out comes from the base.
+    fn read_relative(&mut self, segments: Vec<String>, rest: &[char], base: Option<&Url>) {
+        let mut all = segments;
+        if rest.is_empty() || rest[0] == '?' || rest[0] == '#' {
+            if let Some(b) = base {
+                self.path = b.path.clone();
+                if rest.is_empty() || rest[0] == '#' {
+                    self.query = b.query.clone();
+                }
+                self.read_tail(rest, 0);
+            } else {
+                self.read_path(all, rest, 0);
+            }
+            return;
+        }
+        if self.scheme == "file" && starts_with_drive(rest) {
+            all = Vec::new();
+        } else {
+            shorten(&mut all, self.scheme == "file");
+        }
+        self.read_path(all, rest, 0);
+    }
+
+    pub fn as_str(&self) -> &str { &self.text }
+    pub fn into_string(self) -> String { self.text.clone() }
+    pub fn scheme(&self) -> &str { &self.scheme }
+    pub fn is_special(&self) -> bool { is_special(&self.scheme) }
+    pub fn cannot_be_a_base(&self) -> bool { self.opaque }
+    pub fn has_authority(&self) -> bool { self.host_kind != NO_HOST || self.scheme == "file" }
+    pub fn username(&self) -> &str { &self.username }
+    pub fn password(&self) -> Option<&str> { if self.password.is_empty() { None } else { Some(&self.password) } }
+    pub fn has_host(&self) -> bool { !self.host.is_empty() }
+    pub fn host_str(&self) -> Option<&str> { if self.host.is_empty() { None } else { Some(&self.host) } }
+    /// The host if it is a name and not an address.
+    pub fn domain(&self) -> Option<&str> { if self.host_kind == DOMAIN && !self.host.is_empty() { Some(&self.host) } else { None } }
+    pub fn port(&self) -> Option<u16> { self.port }
+    pub fn port_or_known_default(&self) -> Option<u16> { if self.port.is_some() { self.port } else { default_port(&self.scheme) } }
+    pub fn path(&self) -> &str { &self.path }
+    pub fn query(&self) -> Option<&str> { self.query.as_deref() }
+    pub fn fragment(&self) -> Option<&str> { self.fragment.as_deref() }
+
+    pub fn path_segments(&self) -> Option<Segments> {
+        if self.opaque || !self.path.starts_with("/") { None } else { Some(Segments { all: segments_of(&self.path), at: 0 }) }
+    }
+
+    pub fn query_pairs(&self) -> Pairs {
+        let mut all: Vec<(String, String)> = Vec::new();
+        for part in self.query.clone().unwrap_or_default().split("&") {
+            if part.is_empty() {
+                continue;
+            }
+            let (name, value) = match part.split_once("=") {
+                Some((n, v)) => (n.to_string(), v.to_string()),
+                None => (part.to_string(), String::new()),
+            };
+            all.push((form_decoded(&name), form_decoded(&value)));
+        }
+        Pairs { all: all, at: 0 }
+    }
+
+    pub fn origin(&self) -> Origin {
+        if self.scheme == "blob" {
+            return match Url::parse(&self.path) {
+                Ok(inner) => if inner.scheme == "http" || inner.scheme == "https" { inner.origin() } else { Origin::Opaque(fresh_origin()) },
+                Err(_) => Origin::Opaque(fresh_origin()),
+            };
+        }
+        match (default_port(&self.scheme), self.port_or_known_default()) {
+            (Some(_), Some(port)) => Origin::Tuple(self.scheme.clone(), self.host.clone(), port),
+            _ => Origin::Opaque(fresh_origin()),
+        }
+    }
+
+    // ---- changes ----
+
+    pub fn set_fragment(&mut self, fragment: Option<&str>) {
+        self.fragment = fragment.map(|f| encoded(&cleaned(f), FRAGMENT));
+        self.seal();
+    }
+
+    pub fn set_query(&mut self, query: Option<&str>) {
+        let set = if is_special(&self.scheme) { SPECIAL_QUERY } else { QUERY };
+        self.query = query.map(|q| encoded(&cleaned(q), set));
+        self.seal();
+    }
+
+    pub fn set_path(&mut self, path: &str) {
+        let text = cleaned(path);
+        if self.opaque {
+            self.path = encoded(&text, "?#");
+            if self.path.starts_with("/") {
+                self.path = format!("%2F{}", &self.path[1..]);
+            }
+        } else {
+            let mut start: usize = 0;
+            if !text.is_empty() && (text[0] == '/' || (text[0] == '\\' && is_special(&self.scheme))) {
+                start = 1;
+            }
+            let mut all: Vec<String> = Vec::new();
+            if !text.is_empty() || is_special(&self.scheme) {
+                add_path(&mut all, &text[start..], &self.scheme);
+            }
+            self.path = joined(&all);
+        }
+        self.seal();
+    }
+
+    fn no_authority(&self) -> bool { self.host_kind == NO_HOST || self.host.is_empty() || self.scheme == "file" }
+
+    pub fn set_port(&mut self, port: Option<u16>) -> Result<(), ()> {
+        if self.no_authority() {
+            return Err(());
+        }
+        self.port = if port == default_port(&self.scheme) { None } else { port };
+        self.seal();
+        Ok(())
+    }
+
+    pub fn set_host(&mut self, host: Option<&str>) -> Result<(), ParseError> {
+        if self.opaque {
+            return Err(ParseError::SetHostOnCannotBeABaseUrl);
+        }
+        let special = is_special(&self.scheme);
+        match host {
+            Some(name) => {
+                if name.is_empty() && special && self.scheme != "file" {
+                    return Err(ParseError::EmptyHost);
+                }
+                let mut text = cleaned(name);
+                // Everything after a `:` outside of brackets is left out.
+                if !text.is_empty() && text[0] != '[' {
+                    let colon = position(&text, 0, ":");
+                    if colon == 0 {
+                        return Err(ParseError::InvalidDomainCharacter);
+                    }
+                    text = text[..colon].to_vec();
+                }
+                if text.is_empty() {
+                    self.host = String::new();
+                    self.host_kind = if special { NO_HOST } else { DOMAIN };
+                } else {
+                    let parsed = parse_host(&text, special)?;
+                    self.host = parsed.text;
+                    self.host_kind = parsed.kind;
+                }
+            }
+            None => {
+                if special && self.scheme != "file" {
+                    return Err(ParseError::EmptyHost);
+                }
+                self.host = String::new();
+                self.host_kind = NO_HOST;
+                self.port = None;
+                self.username = String::new();
+                self.password = String::new();
+            }
+        }
+        self.seal();
+        Ok(())
+    }
+
+    pub fn set_username(&mut self, username: &str) -> Result<(), ()> {
+        if self.no_authority() {
+            return Err(());
+        }
+        let text: Vec<char> = username.chars().collect();
+        self.username = encoded(&text, USERINFO);
+        self.seal();
+        Ok(())
+    }
+
+    pub fn set_password(&mut self, password: Option<&str>) -> Result<(), ()> {
+        if self.no_authority() {
+            return Err(());
+        }
+        let text: Vec<char> = password.unwrap_or("").chars().collect();
+        self.password = encoded(&text, USERINFO);
+        self.seal();
+        Ok(())
+    }
+
+    /// Only between `http`, `https`, `ws`, `wss` and `ftp`, or between other schemes.
+    pub fn set_scheme(&mut self, scheme: &str) -> Result<(), ()> {
+        let name = scheme.to_ascii_lowercase();
+        let first = name.chars().next().unwrap_or('0');
+        if !first.is_ascii_alphabetic() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.') {
+            return Err(());
+        }
+        if is_special(&name) != is_special(&self.scheme) || (name == "file") != (self.scheme == "file") {
+            return Err(());
+        }
+        self.scheme = name;
+        if self.port == default_port(&self.scheme) {
+            self.port = None;
+        }
+        self.seal();
+        Ok(())
+    }
+
+    pub fn path_segments_mut(&mut self) -> Result<PathSegmentsMut<'_>, ()> {
+        if self.opaque { Err(()) } else { Ok(PathSegmentsMut { url: self }) }
+    }
+
+    pub fn query_pairs_mut(&mut self) -> Serializer<'_> { Serializer { url: self } }
+}
+
+/// Setters leave out tabs and line breaks, as the parser does.
+fn cleaned(text: &str) -> Vec<char> {
+    text.chars().filter(|c| *c != '\t' && *c != '\n' && *c != '\r').collect()
+}
+
+fn parse_with(input: &str, base: Option<&Url>) -> Result<Url, ParseError> {
+    let trimmed = input.trim_matches(|c: char| (c as u32) <= 0x20);
+    let text = cleaned(trimmed);
+    let n = text.len();
+    let mut colon: usize = 0;
+    if n > 0 && text[0].is_ascii_alphabetic() {
+        while colon < n && (text[colon].is_ascii_alphanumeric() || text[colon] == '+' || text[colon] == '-' || text[colon] == '.') {
+            colon += 1;
+        }
+    }
+    let mut from: usize = 0;
+    let mut scheme = String::new();
+    if colon > 0 && colon < n && text[colon] == ':' {
+        let name: String = text[..colon].iter().collect();
+        scheme = name.to_ascii_lowercase();
+        from = colon + 1;
+    }
+    let slash = |i: usize| i < n && text[i] == '/';
+    if scheme.is_empty() || (is_special(&scheme) && scheme != "file" && base.is_some_and(|b| b.scheme == scheme) && !(slash(from) && slash(from + 1))) {
+        let b = match base {
+            Some(b) => b,
+            None => return Err(ParseError::RelativeUrlWithoutBase),
+        };
+        if b.opaque && (n == 0 || text[0] != '#') {
+            return Err(ParseError::RelativeUrlWithCannotBeABaseBase);
+        }
+        let mut url = blank(&b.scheme);
+        if b.opaque {
+            url.path = b.path.clone();
+            url.opaque = true;
+            url.query = b.query.clone();
+            url.read_tail(&text, 0);
+        } else if b.scheme == "file" {
+            url.read_file(&text, from, base)?;
+        } else {
+            let special = is_special(&b.scheme);
+            let either = |i: usize| i < n && (text[i] == '/' || (special && text[i] == '\\'));
+            if either(from) && either(from + 1) {
+                let mut start = from + 2;
+                while special && either(start) {
+                    start += 1;
+                }
+                url.read_authority(&text, start)?;
+            } else {
+                url.copy_authority(b);
+                if either(from) {
+                    url.read_path(Vec::new(), &text, from);
+                } else {
+                    url.read_relative(segments_of(&b.path), &text[from..], base);
+                }
+            }
+        }
+        url.seal();
+        return Ok(url);
+    }
+    let mut url = blank(&scheme);
+    if scheme == "file" {
+        url.read_file(&text, from, base.filter(|b| b.scheme == "file"))?;
+    } else if is_special(&scheme) {
+        let mut start = from;
+        while start < n && (text[start] == '/' || text[start] == '\\') {
+            start += 1;
+        }
+        url.read_authority(&text, start)?;
+    } else if slash(from) && slash(from + 1) {
+        url.read_authority(&text, from + 2)?;
+    } else if slash(from) {
+        url.read_path(Vec::new(), &text, from);
+    } else {
+        let end = position(&text, from, "?#");
+        url.opaque = true;
+        url.path = encoded(&text[from..end], "");
+        url.read_tail(&text, end);
+    }
+    url.seal();
+    Ok(url)
+}
+
+impl Clone for Url {
+    pub fn clone(&self) -> Url {
+        Url {
+            text: self.text.clone(),
+            scheme: self.scheme.clone(),
+            username: self.username.clone(),
+            password: self.password.clone(),
+            host: self.host.clone(),
+            host_kind: self.host_kind,
+            port: self.port,
+            path: self.path.clone(),
+            opaque: self.opaque,
+            query: self.query.clone(),
+            fragment: self.fragment.clone(),
+        }
+    }
+}
+
+impl PartialEq for Url {
+    pub fn eq(&self, other: &Url) -> bool { self.text == other.text }
+}
+
+impl std::fmt::Display for Url {
+    pub fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.text) }
+}
+
+/// Only the origin: the path, the query and the user part can hold a secret. The crate shows all of it.
+impl std::fmt::Debug for Url {
+    pub fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "Url({}/..)", self.origin().ascii_serialization()) }
+}
+
+impl std::str::FromStr for Url {
+    type Err = ParseError;
+    pub fn from_str(s: &str) -> Result<Url, ParseError> { Url::parse(s) }
+}
+
+/// What `path_segments` goes through.
+pub struct Segments {
+    all: Vec<String>,
+    at: usize,
+}
+
+impl Iterator for Segments {
+    type Item = String;
+    pub fn next(&mut self) -> Option<String> {
+        self.at += 1;
+        self.all.get(self.at - 1).cloned()
+    }
+}
+
+/// What `query_pairs` goes through.
+pub struct Pairs {
+    all: Vec<(String, String)>,
+    at: usize,
+}
+
+impl Iterator for Pairs {
+    type Item = (String, String);
+    pub fn next(&mut self) -> Option<(String, String)> {
+        self.at += 1;
+        self.all.get(self.at - 1).cloned()
+    }
+}
+
+pub struct PathSegmentsMut<'a> {
+    url: &'a mut Url,
+}
+
+impl<'a> PathSegmentsMut<'a> {
+    fn put(&mut self, segments: Vec<String>) {
+        self.url.path = if segments.is_empty() && !self.url.path.is_empty() { "/".to_string() } else { joined(&segments) };
+        self.url.seal();
+    }
+
+    pub fn clear(&mut self) -> &mut Self {
+        self.put(Vec::new());
+        self
+    }
+
+    pub fn pop_if_empty(&mut self) -> &mut Self {
+        let mut all = segments_of(&self.url.path);
+        if !all.is_empty() && all[all.len() - 1].is_empty() {
+            all.pop();
+            self.put(all);
+        }
+        self
+    }
+
+    pub fn pop(&mut self) -> &mut Self {
+        let mut all = segments_of(&self.url.path);
+        all.pop();
+        self.put(all);
+        self
+    }
+
+    /// One segment: `/`, `?`, `#` and `%` in it are encoded, and `.` and `..` add nothing.
+    pub fn push(&mut self, segment: &str) -> &mut Self {
+        if segment == "." || segment == ".." {
+            return self;
+        }
+        let mut all = segments_of(&self.url.path);
+        if all.len() == 1 && all[0].is_empty() {
+            all.pop();
+        }
+        all.push(encoded(&cleaned(segment), if is_special(&self.url.scheme) { SPECIAL_SEGMENT } else { SEGMENT }));
+        self.put(all);
+        self
+    }
+}
+
+/// What `query_pairs_mut` gives.
+pub struct Serializer<'a> {
+    url: &'a mut Url,
+}
+
+impl<'a> Serializer<'a> {
+    pub fn clear(&mut self) -> &mut Self {
+        self.url.query = Some(String::new());
+        self.url.seal();
+        self
+    }
+
+    pub fn append_pair(&mut self, name: &str, value: &str) -> &mut Self {
+        let mut q = self.url.query.clone().unwrap_or_default();
+        if !q.is_empty() {
+            q.push('&');
+        }
+        q.push_str(&format!("{}={}", form_encoded(name), form_encoded(value)));
+        self.url.query = Some(q);
+        self.url.seal();
+        self
+    }
+}
+
+static ORIGINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn fresh_origin() -> u64 { ORIGINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
+
+/// Scheme, host and port; an opaque one is only equal to its own copies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Origin {
+    Opaque(u64),
+    Tuple(String, String, u16),
+}
+
+impl Origin {
+    pub fn is_tuple(&self) -> bool { matches!(self, Origin::Tuple(_, _, _)) }
+
+    pub fn ascii_serialization(&self) -> String {
+        match self {
+            Origin::Opaque(_) => "null".to_string(),
+            Origin::Tuple(scheme, host, port) => {
+                if default_port(scheme) == Some(*port) { format!("{}://{}", scheme, host) } else { format!("{}://{}:{}", scheme, host, port) }
+            }
+        }
+    }
+}

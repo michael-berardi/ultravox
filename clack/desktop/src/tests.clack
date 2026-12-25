@@ -1,0 +1,189 @@
+use crate::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+use crate::window::{Effect, EffectState, EffectsBuilder};
+use crate::{AppHandle, State, WebviewUrl, WebviewWindowBuilder};
+use serde::Serialize;
+use std::time::{Duration, Instant};
+
+struct Counter {
+    pub start: i64,
+    pub names: Vec<String>,
+}
+struct Never {
+    pub n: i64,
+}
+extern "C" {
+    #[axiom]
+    fn desktop_put_1(value: &mut Vec<Counter>);
+    #[axiom]
+    fn desktop_get_1() -> &'static Counter;
+    #[axiom]
+    fn desktop_put_2(value: &mut Vec<Never>);
+    #[axiom]
+    fn desktop_get_2() -> &'static Never;
+}
+impl crate::Managed for Counter {
+    fn slot() -> i64 { 1 }
+    fn put(value: &mut Vec<Counter>) { unsafe { desktop_put_1(value) } }
+    fn get() -> &'static Counter { unsafe { desktop_get_1() } }
+}
+impl crate::Managed for Never {
+    fn slot() -> i64 { 2 }
+    fn put(value: &mut Vec<Never>) { unsafe { desktop_put_2(value) } }
+    fn get() -> &'static Never { unsafe { desktop_get_2() } }
+}
+
+extern "C" {
+    #[axiom]
+    fn desktop_said() -> String;
+}
+fn said() -> String {
+    unsafe {
+        desktop_said()
+    }
+}
+
+fn total(state: State<'_, Counter>) -> i64 {
+    state.start + state.inner().names.len() as i64
+}
+
+#[test]
+fn state_is_kept_once_per_type() {
+    let app = crate::handle();
+    assert!(app.try_state::<Never>().is_none());
+    assert!(app.manage(Counter { start: 4, names: vec!["a".to_string(), "b".to_string()] }));
+    assert!(!app.manage(Counter { start: 9, names: Vec::new() }));
+    assert_eq!(total(app.state()), 6);
+    assert_eq!(app.clone().state::<Counter>().names[1], "b");
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Failure {
+    code: String,
+    retry_after: i64,
+}
+
+#[test]
+fn errors_are_text_or_json() {
+    assert_eq!(crate::ipc::error("plain".to_string()), "plain");
+    assert_eq!(crate::ipc::error(Failure { code: "x".to_string(), retry_after: 3 }), "{\"code\":\"x\",\"retryAfter\":3}");
+    assert_eq!(crate::ipc::now(Err("no".to_string())), "!no");
+}
+
+#[test]
+fn arguments_are_checked_by_name_and_type() {
+    let call = crate::ipc::call("main".to_string(), "c".to_string(), "{\"sessionId\":\"a\",\"cols\":80,\"extra\":1}".to_string()).unwrap();
+    let id: Result<String, String> = crate::ipc::arg(&call, "sessionId");
+    let cols: Result<u32, String> = crate::ipc::arg(&call, "cols");
+    let wrong: Result<u32, String> = crate::ipc::arg(&call, "sessionId");
+    let none: Result<Option<u32>, String> = crate::ipc::optional(&call, "limit");
+    let missing: Result<String, String> = crate::ipc::arg(&call, "path");
+    assert_eq!(id.unwrap(), "a");
+    assert_eq!(cols.unwrap(), 80);
+    assert!(wrong.unwrap_err().starts_with("invalid args `sessionId` for command `c`: invalid type"));
+    assert_eq!(none.unwrap(), None);
+    assert_eq!(missing.unwrap_err(), "invalid args `path` for command `c`: command c missing required key path");
+}
+
+#[test]
+fn windows() {
+    let app = crate::handle();
+    assert!(app.get_webview_window("other").is_none());
+    let main = app.get_webview_window("main").unwrap();
+    let at = main.outer_position().unwrap();
+    assert_eq!(at.y, 41.0);
+    assert_eq!(at.to_logical::<f64>(main.scale_factor().unwrap()).y, 20.5);
+    assert_eq!(main.inner_size().unwrap().width, 1600.0);
+    assert!(main.is_visible().unwrap() && !main.is_focused().unwrap());
+    let glass = EffectsBuilder::new().effect(Effect::UnderWindowBackground).state(EffectState::FollowsWindowActiveState).build();
+    assert!(main.set_effects(Some(glass)).is_ok() && main.set_theme(None).is_ok());
+    let made = WebviewWindowBuilder::new(&app, "display-1", WebviewUrl::App("index.html?a=1".into())).title("T").decorations(false).position(1.5, 2.0).inner_size(300.0, 200.0).focused(false).visible(true).level(5).center().build();
+    assert_eq!(made.unwrap().label(), "display-1");
+    assert!(said().contains("window main setVibrancy {\"state\":\"followsWindow\",\"value\":\"underWindowBackground\"}\nwindow main setTheme {\"value\":null}\n"));
+    assert!(said().contains("window display-1 open {\"borderless\":true,\"center\":true,\"focus\":false,\"height\":200.0,\"level\":5,\"title\":\"T\",\"url\":\"index.html?a=1\""));
+    assert!(WebviewWindowBuilder::new(&app, "other", WebviewUrl::App("index.html".into())).build().is_err());
+}
+
+fn bar(app: &AppHandle) -> Result<Menu, String> {
+    let settings = MenuItem::with_id(app, "open-settings", "Settings…", true, Some("CmdOrCtrl+,"))?;
+    let help = MenuItem::with_id(app, "open-help", "Help", true, None::<&str>)?;
+    let first = Submenu::with_items(app, "Test", true, &[&PredefinedMenuItem::about(app, None, None)?, &settings])?;
+    let last = Submenu::new(app, "Help", true)?;
+    last.append(&help)?;
+    Menu::with_items(app, &[&first, &last])
+}
+
+#[test]
+fn a_launch_from_menu_to_exit() {
+    let code = crate::Builder::default()
+        .plugin(crate::single_instance::init(|app, args, cwd| { let _ = app.emit("again", format!("{} {}", args.len(), cwd)); }))
+        .menu(|app| bar(app))
+        .on_menu_event(|app, event| match event.id() {
+            "open-settings" => {
+                let _ = app.emit_to("main", "menu:open-settings", ());
+            }
+            _ => {}
+        })
+        .setup(|app| {
+            app.emit("ready", vec![1, 2])?;
+            Ok(())
+        })
+        .run(|app, event| if event == crate::RunEvent::Exit { app.exit(0); });
+    assert_eq!(code, 0);
+    assert_eq!(said(), "menu App open-settings Settings… CmdOrCtrl+,\nmenu Help open-help Help -\nemit ready [1,2]\n");
+    crate::window_event("main".to_string(), "menu".to_string(), "{\"id\":\"open-settings\"}".to_string());
+    crate::window_event("main".to_string(), "second-instance".to_string(), "{\"args\":[\"a\",\"b\"],\"cwd\":\"/x\"}".to_string());
+    crate::stop();
+    assert!(said().ends_with("emit_to main menu:open-settings null\nemit again \"2 /x\"\nquit 0\n"));
+    assert_eq!(crate::Builder::default().setup(|_app| Err("why".to_string())).run(|_app, _event| {}), 1);
+}
+
+#[test]
+fn threads_links_and_files() {
+    let word = "a".to_string();
+    assert_eq!(crate::async_runtime::spawn_blocking(move || format!("{}b", word)).join().unwrap(), "ab");
+    let name = "from-a-thread".to_string();
+    crate::async_runtime::spawn(move || { let _ = crate::handle().emit(&name, 1); });
+    let mut tries = 0;
+    while !said().contains("emit from-a-thread 1") && tries < 200 {
+        std::thread::sleep(Duration::from_millis(5));
+        tries += 1;
+    }
+    assert!(tries < 200);
+    assert!(crate::opener::open_url("https://example.com", None::<&str>).is_ok());
+    assert!(crate::opener::open_url("file:///etc", None).is_err());
+    assert_eq!(crate::dialog::open(serde_json::json!({ "title": "x" })).unwrap().as_str(), Some("/tmp/a"));
+    assert!(crate::handle().path().resource_dir().unwrap().join("a").is_absolute());
+    assert_eq!(crate::handle().package_info().version, "1.2.3");
+    assert!(crate::handle().emit("bad", 1).is_err());
+}
+
+fn slow(call: &crate::ipc::Call) -> Result<String, String> {
+    std::thread::sleep(Duration::from_millis(60));
+    let n: Result<i64, String> = crate::ipc::arg(call, "n");
+    match n { Ok(n) => crate::ipc::json(n + 1), Err(why) => Err(why) }
+}
+#[test]
+fn a_slow_command_answers_later() {
+    let good = crate::ipc::call("main".to_string(), "slow".to_string(), "{\"n\":1}".to_string()).unwrap();
+    let started = Instant::now();
+    crate::ipc::later(good, slow);
+    assert!(started.elapsed() < Duration::from_millis(40));
+    assert_eq!(said(), "");
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(said(), "resolve 1 2\n");
+    crate::ipc::later(crate::ipc::call("main".to_string(), "slow".to_string(), "{}".to_string()).unwrap(), slow);
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(said().contains("reject 1 invalid args `n`"));
+}
+
+#[test]
+fn clipboard_and_menu_bar_item() {
+    let app = crate::handle();
+    app.clipboard().write_text("a transcript").unwrap();
+    assert!(app.clipboard().write_text("a\0b".to_string()).is_err());
+    app.set_tray(serde_json::json!({ "tooltip": "Test" })).unwrap();
+    let text = said();
+    assert!(text.contains("copy a transcript\n") && !text.contains("copy a\n"));
+    assert!(text.contains("tray {\"tooltip\":\"Test\"}"));
+}

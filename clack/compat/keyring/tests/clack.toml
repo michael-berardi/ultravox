@@ -1,0 +1,10 @@
+[package]
+name = "keyring_tests"
+version = "0.1.0"
+
+[dependencies]
+keyring = { path = ".." }
+
+[build]
+c_sources = ["c/no_dialogs.c"]
+macos_frameworks = ["Security"]

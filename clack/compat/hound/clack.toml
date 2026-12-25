@@ -1,0 +1,6 @@
+[package]
+name = "hound"
+version = "3.5.1"
+description = "The part of the Rust hound crate that UltraVox uses: reads and writes WAV files."
+
+[dependencies]

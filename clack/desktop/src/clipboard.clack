@@ -1,0 +1,23 @@
+extern "C" {
+    #[axiom]
+    fn desktop_copy(text: &str) -> i64;
+}
+
+/// In Tauri a trait that gives the app `clipboard()`; here the app has it.
+pub struct ClipboardExt;
+
+pub struct Clipboard {
+    pub seal: bool,
+}
+impl Clipboard {
+    pub fn write_text(&self, text: impl Into<String>) -> Result<(), String> {
+        let text: String = text.into();
+        if text.contains('\0') {
+            return Err("text with a zero character cannot be copied".to_string());
+        }
+        if unsafe { desktop_copy(&text) } != 0 {
+            return Err("the clipboard did not take the text".to_string());
+        }
+        Ok(())
+    }
+}

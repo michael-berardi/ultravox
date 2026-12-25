@@ -1,0 +1,109 @@
+//! Bezel makes the usual menus with the usual items itself: the application menu, Edit and Window. So a predefined item here is
+//! only a place in a list, and the app's own items are added to the menu of their title, in order.
+use crate::AppHandle;
+
+extern "C" {
+    #[axiom]
+    fn desktop_menu_add(menu: &str, id: &str, title: &str, key: &str) -> i64;
+}
+
+pub struct MenuItem {
+    id: String,
+    title: String,
+    key: String,
+}
+impl MenuItem {
+    /// An item that is off is not supported: UltraTerm has none.
+    pub fn with_id(app: &AppHandle, id: impl Into<String>, title: impl Into<String>, enabled: bool, key: Option<&str>) -> Result<MenuItem, String> {
+        if !enabled {
+            return Err("a menu item cannot start disabled".to_string());
+        }
+        Ok(MenuItem {
+            id: id.into(), title: title.into(), key: key.unwrap_or("").to_string()
+        })
+    }
+}
+
+fn usual() -> Result<MenuItem, String> {
+    Ok(MenuItem {
+        id: String::new(), title: String::new(), key: String::new()
+    })
+}
+pub struct PredefinedMenuItem;
+impl PredefinedMenuItem {
+    pub fn about(app: &AppHandle, title: Option<&str>, about: Option<&str>) -> Result<MenuItem, String> { usual() }
+    pub fn separator(app: &AppHandle) -> Result<MenuItem, String> { usual() }
+    pub fn services(app: &AppHandle, title: Option<&str>) -> Result<MenuItem, String> { usual() }
+    pub fn hide(app: &AppHandle, title: Option<&str>) -> Result<MenuItem, String> { usual() }
+    pub fn hide_others(app: &AppHandle, title: Option<&str>) -> Result<MenuItem, String> { usual() }
+    pub fn show_all(app: &AppHandle, title: Option<&str>) -> Result<MenuItem, String> { usual() }
+    pub fn quit(app: &AppHandle, title: Option<&str>) -> Result<MenuItem, String> { usual() }
+    pub fn undo(app: &AppHandle, title: Option<&str>) -> Result<MenuItem, String> { usual() }
+    pub fn redo(app: &AppHandle, title: Option<&str>) -> Result<MenuItem, String> { usual() }
+    pub fn cut(app: &AppHandle, title: Option<&str>) -> Result<MenuItem, String> { usual() }
+    pub fn copy(app: &AppHandle, title: Option<&str>) -> Result<MenuItem, String> { usual() }
+    pub fn paste(app: &AppHandle, title: Option<&str>) -> Result<MenuItem, String> { usual() }
+    pub fn select_all(app: &AppHandle, title: Option<&str>) -> Result<MenuItem, String> { usual() }
+    pub fn fullscreen(app: &AppHandle, title: Option<&str>) -> Result<MenuItem, String> { usual() }
+    pub fn minimize(app: &AppHandle, title: Option<&str>) -> Result<MenuItem, String> { usual() }
+    pub fn maximize(app: &AppHandle, title: Option<&str>) -> Result<MenuItem, String> { usual() }
+    pub fn bring_all_to_front(app: &AppHandle, title: Option<&str>) -> Result<MenuItem, String> { usual() }
+}
+
+pub struct Submenu {
+    title: String,
+}
+impl Submenu {
+    pub fn new(app: &AppHandle, title: impl Into<String>, enabled: bool) -> Result<Submenu, String> {
+        Ok(Submenu {
+            title: title.into()
+        })
+    }
+    pub fn with_items(app: &AppHandle, title: impl Into<String>, enabled: bool, items: &[&MenuItem]) -> Result<Submenu, String> {
+        let menu = Submenu {
+            title: title.into()
+        };
+        for item in items {
+            menu.append(item)?;
+        }
+        Ok(menu)
+    }
+    pub fn append(&self, item: &MenuItem) -> Result<(), String> {
+        if item.id == "" {
+            return Ok(());
+        }
+        // The application menu is named after the app; Bezel calls it "App".
+        let title = if self.title == crate::handle().package_info().name { "App".to_string() } else { self.title.clone() };
+        if unsafe { desktop_menu_add(&title, &item.id, &item.title, &item.key) } != 0 {
+            return Err(format!("the menu item {} was refused (its shortcut is '{}')", item.id, item.key));
+        }
+        Ok(())
+    }
+}
+
+pub struct Menu {
+    seal: bool,
+}
+impl Menu {
+    pub fn with_items(app: &AppHandle, menus: &[&Submenu]) -> Result<Menu, String> {
+        Ok(Menu {
+            seal: true
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MenuEvent {
+    id: String,
+}
+impl MenuEvent {
+    pub fn new(id: String) -> MenuEvent {
+        MenuEvent {
+            id: id
+        }
+    }
+    /// Tauri's `event.id().as_ref()` is `event.id()` here.
+    pub fn id(&self) -> &str {
+        self.id.as_str()
+    }
+}

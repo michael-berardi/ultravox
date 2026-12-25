@@ -45,15 +45,15 @@ Automatic refresh runs only with an UltraVox Pro license, only after opt-in, onl
 
 ## Agent-first checks
 
-Build the control binary with its CLI feature, then use:
+`ultravox-control` is in the app, at `UltraVox.app/Contents/MacOS/ultravox-control`:
 
 ```bash
-cargo run -p ultravox --features cli --bin ultravox-control -- dictionary-smoke
-cargo run -p ultravox --features cli --bin ultravox-control -- \
+ultravox-control dictionary-smoke
+ultravox-control \
   dictionary-apply "Send retext to Ultra Box." $'Retex\nUltraVox = Ultra Box'
-cargo run -p ultravox --features cli --bin ultravox-control -- \
+ultravox-control \
   retex-scan /path/to/disposable-vault
-cargo run -p ultravox --features cli --bin ultravox-control -- \
+ultravox-control \
   retex-apply /path/to/disposable-vault "retext and Ultra Box"
 ```
 

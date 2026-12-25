@@ -1,0 +1,6 @@
+[package]
+name = "reqwest_tests"
+version = "0.1.0"
+
+[dependencies]
+reqwest = { path = ".." }

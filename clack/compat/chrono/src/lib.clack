@@ -1,0 +1,786 @@
+//! The names of chrono 0.4 that UltraTerm calls. Calendar arithmetic, the local zone, formats and parsing are datetime's.
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const FIRST: i64 = -377705116800; // -9999-01-01T00:00:00Z, the first instant datetime's calendar holds
+const LAST: i64 = 253402300799; // 9999-12-31T23:59:59Z
+const G: i64 = 1000000000;
+
+fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b;
+    if a % b != 0 && (a % b < 0) != (b < 0) { q - 1 } else { q }
+}
+
+fn two(n: i64) -> String {
+    if n < 10 { format!("0{}", n) } else { format!("{}", n) }
+}
+
+fn four(n: i64) -> String {
+    let sign = if n < 0 { "-" } else if n > 9999 { "+" } else { "" };
+    let a = if n < 0 { -n } else { n };
+    let zeros = if a < 10 { "000" } else if a < 100 { "00" } else if a < 1000 { "0" } else { "" };
+    format!("{}{}{}", sign, zeros, a)
+}
+
+fn date_text(days: i64) -> String {
+    let d = datetime::date_from_days(days);
+    format!("{}-{}-{}", four(d.0), two(d.1), two(d.2))
+}
+
+fn nanos_text(nanos: i64) -> String {
+    if nanos == 0 {
+        return String::new();
+    }
+    let digits = if nanos % 1000000 == 0 { 3 } else if nanos % 1000 == 0 { 6 } else { 9 };
+    let mut n = if digits == 3 { nanos / 1000000 } else if digits == 6 { nanos / 1000 } else { nanos };
+    let mut text = String::new();
+    for _i in 0..digits {
+        text = format!("{}{}", n % 10, text);
+        n /= 10;
+    }
+    format!(".{}", text)
+}
+
+fn clock_text(rest: i64) -> String {
+    format!("{}:{}:{}", two(rest / 3600), two(rest / 60 % 60), two(rest % 60))
+}
+
+fn offset_text(off: i64) -> String {
+    let a = if off < 0 { -off } else { off };
+    let sign = if off < 0 { "-" } else { "+" };
+    let m = (a + 30) / 60;
+    format!("{}{}:{}", sign, two(m / 60), two(m % 60))
+}
+
+/// Why a text could not be read. The words are datetime's, not chrono's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParseError {
+    pub message: String,
+}
+
+impl std::error::Error for ParseError {}
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.message.clone()) }
+}
+
+fn parse_error(message: String) -> ParseError {
+    ParseError { message: message }
+}
+
+/// What `format` gives: show it with `{}` or `to_string`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DelayedFormat {
+    pub text: String,
+}
+
+impl std::fmt::Display for DelayedFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.pad(&self.text.clone()) }
+}
+
+fn formatted(t: &datetime::Time, pattern: &str) -> DelayedFormat {
+    match datetime::format_time(t, pattern) {
+        Ok(text) => DelayedFormat { text: text },
+        Err(why) => { panic!("chrono format '{}': {}", pattern, why); }
+    }
+}
+
+/// A count of days to move a date by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Days {
+    pub n: i64,
+}
+
+impl Days {
+    pub fn new(num: u64) -> Days {
+        Days { n: num as i64 }
+    }
+}
+
+/// chrono's Duration: whole seconds and, above them, nanoseconds from 0 to 999999999.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TimeDelta {
+    pub secs: i64,
+    pub nanos: i64,
+}
+
+pub type Duration = TimeDelta;
+
+fn delta_ns(secs: i64, nanos: i64) -> TimeDelta {
+    let s = secs + floor_div(nanos, G);
+    TimeDelta { secs: s, nanos: nanos - floor_div(nanos, G) * G }
+}
+
+fn delta(secs: i64) -> TimeDelta {
+    TimeDelta { secs: secs, nanos: 0 }
+}
+
+impl TimeDelta {
+    pub fn zero() -> TimeDelta { delta(0) }
+    pub fn weeks(n: i64) -> TimeDelta { delta(n * 604800) }
+    pub fn days(n: i64) -> TimeDelta { delta(n * 86400) }
+    pub fn hours(n: i64) -> TimeDelta { delta(n * 3600) }
+    pub fn minutes(n: i64) -> TimeDelta { delta(n * 60) }
+    pub fn seconds(n: i64) -> TimeDelta { delta(n) }
+    pub fn milliseconds(n: i64) -> TimeDelta { delta_ns(floor_div(n, 1000), (n - floor_div(n, 1000) * 1000) * 1000000) }
+    /// Toward zero, as are the larger units.
+    pub fn num_seconds(&self) -> i64 {
+        if self.secs < 0 && self.nanos > 0 { self.secs + 1 } else { self.secs }
+    }
+    pub fn num_milliseconds(&self) -> i64 {
+        let sub = if self.secs < 0 && self.nanos > 0 { self.nanos - G } else { self.nanos };
+        self.num_seconds() * 1000 + sub / 1000000
+    }
+    pub fn num_minutes(&self) -> i64 { self.num_seconds() / 60 }
+    pub fn num_hours(&self) -> i64 { self.num_seconds() / 3600 }
+    pub fn num_days(&self) -> i64 { self.num_seconds() / 86400 }
+    pub fn num_weeks(&self) -> i64 { self.num_days() / 7 }
+}
+
+impl std::ops::Add<TimeDelta> for TimeDelta {
+    type Output = TimeDelta;
+    pub fn add(self, o: TimeDelta) -> TimeDelta { delta_ns(self.secs + o.secs, self.nanos + o.nanos) }
+}
+
+impl std::ops::Sub<TimeDelta> for TimeDelta {
+    type Output = TimeDelta;
+    pub fn sub(self, o: TimeDelta) -> TimeDelta { delta_ns(self.secs - o.secs, self.nanos - o.nanos) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Weekday {
+    Mon,
+    Tue,
+    Wed,
+    Thu,
+    Fri,
+    Sat,
+    Sun,
+}
+
+
+impl Weekday {
+    pub fn num_days_from_monday(&self) -> u32 {
+        match *self {
+            Weekday::Mon => 0,
+            Weekday::Tue => 1,
+            Weekday::Wed => 2,
+            Weekday::Thu => 3,
+            Weekday::Fri => 4,
+            Weekday::Sat => 5,
+            Weekday::Sun => 6,
+        }
+    }
+}
+
+// 1 is Monday.
+fn weekday_from(n: i64) -> Weekday {
+    if n == 1 { Weekday::Mon } else if n == 2 { Weekday::Tue } else if n == 3 { Weekday::Wed } else if n == 4 { Weekday::Thu } else if n == 5 { Weekday::Fri } else if n == 6 { Weekday::Sat } else { Weekday::Sun }
+}
+
+pub trait Datelike {
+    fn year(&self) -> i32;
+    fn month(&self) -> u32;
+    fn day(&self) -> u32;
+    fn ordinal(&self) -> u32;
+    fn weekday(&self) -> Weekday;
+}
+
+pub trait Timelike {
+    fn hour(&self) -> u32;
+    fn minute(&self) -> u32;
+    fn second(&self) -> u32;
+    fn nanosecond(&self) -> u32;
+}
+
+fn year_of(days: i64) -> i32 { datetime::date_from_days(days).0 as i32 }
+fn month_of(days: i64) -> u32 { datetime::date_from_days(days).1 as u32 }
+fn day_of(days: i64) -> u32 { datetime::date_from_days(days).2 as u32 }
+fn ordinal_of(days: i64) -> u32 {
+    let d = datetime::date_from_days(days);
+    (days - datetime::days_from_date(d.0, 1, 1) + 1) as u32
+}
+
+/// A date with no zone, as days since 1970-01-01.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NaiveDate {
+    pub days: i64,
+}
+
+fn date_of(days: i64) -> Option<NaiveDate> {
+    if days < -4371587 || days > 2932896 { None } else { Some(NaiveDate { days: days }) }
+}
+
+fn date_must(days: i64) -> NaiveDate {
+    match date_of(days) {
+        Some(d) => d,
+        None => { panic!("chrono: date out of range"); }
+    }
+}
+
+impl NaiveDate {
+    pub fn from_ymd_opt(year: i32, month: u32, day: u32) -> Option<NaiveDate> {
+        match datetime::civil(year as i64, month as i64, day as i64, 0, 0, 0) {
+            Some(_) => Some(NaiveDate { days: datetime::days_from_date(year as i64, month as i64, day as i64) }),
+            None => None,
+        }
+    }
+    pub fn parse_from_str(s: &str, fmt: &str) -> Result<NaiveDate, ParseError> {
+        match datetime::parse(s, fmt) {
+            Ok(p) => Ok(NaiveDate { days: datetime::days_from_date(p.civil.year, p.civil.month, p.civil.day) }),
+            Err(why) => Err(parse_error(why)),
+        }
+    }
+    pub fn and_hms_opt(&self, hour: u32, min: u32, sec: u32) -> Option<NaiveDateTime> {
+        if hour > 23 || min > 59 || sec > 59 {
+            return None;
+        }
+        Some(NaiveDateTime { secs: self.days * 86400 + hour as i64 * 3600 + min as i64 * 60 + sec as i64, nanos: 0 })
+    }
+    pub fn pred_opt(&self) -> Option<NaiveDate> { date_of(self.days - 1) }
+    pub fn succ_opt(&self) -> Option<NaiveDate> { date_of(self.days + 1) }
+    pub fn checked_sub_days(self, days: Days) -> Option<NaiveDate> {
+        if days.n < 0 || days.n > 8000000 { return None; }
+        date_of(self.days - days.n)
+    }
+    pub fn checked_add_days(self, days: Days) -> Option<NaiveDate> {
+        if days.n < 0 || days.n > 8000000 { return None; }
+        date_of(self.days + days.n)
+    }
+    pub fn format(&self, fmt: &str) -> DelayedFormat {
+        let t = datetime::from_unix(self.days * 86400);
+        formatted(&t, fmt)
+    }
+}
+
+impl Datelike for NaiveDate {
+    pub fn year(&self) -> i32 { year_of(self.days) }
+    pub fn month(&self) -> u32 { month_of(self.days) }
+    pub fn day(&self) -> u32 { day_of(self.days) }
+    pub fn ordinal(&self) -> u32 { ordinal_of(self.days) }
+    pub fn weekday(&self) -> Weekday { weekday_from(datetime::weekday_of_days(self.days)) }
+}
+
+impl std::fmt::Display for NaiveDate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&date_text(self.days)) }
+}
+
+impl std::fmt::Debug for NaiveDate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&date_text(self.days)) }
+}
+
+impl std::ops::Add<TimeDelta> for NaiveDate {
+    type Output = NaiveDate;
+    pub fn add(self, d: TimeDelta) -> NaiveDate { date_must(self.days + d.num_days()) }
+}
+
+impl std::ops::Sub<TimeDelta> for NaiveDate {
+    type Output = NaiveDate;
+    pub fn sub(self, d: TimeDelta) -> NaiveDate { date_must(self.days - d.num_days()) }
+}
+
+impl std::ops::Add<Days> for NaiveDate {
+    type Output = NaiveDate;
+    pub fn add(self, d: Days) -> NaiveDate { date_must(self.days + d.n) }
+}
+
+impl std::ops::Sub<Days> for NaiveDate {
+    type Output = NaiveDate;
+    pub fn sub(self, d: Days) -> NaiveDate { date_must(self.days - d.n) }
+}
+
+impl std::ops::Sub<NaiveDate> for NaiveDate {
+    type Output = TimeDelta;
+    pub fn sub(self, o: NaiveDate) -> TimeDelta { delta((self.days - o.days) * 86400) }
+}
+
+/// A date and a time of day with no zone, as seconds on a clock that never changes.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NaiveDateTime {
+    pub secs: i64,
+    pub nanos: i64,
+}
+
+fn naive_must(secs: i64, nanos: i64) -> NaiveDateTime {
+    if secs < FIRST || secs > LAST { panic!("chrono: date and time out of range"); }
+    NaiveDateTime { secs: secs, nanos: nanos }
+}
+
+fn naive_text(n: &NaiveDateTime, between: &str) -> String {
+    let days = floor_div(n.secs, 86400);
+    format!("{}{}{}{}", date_text(days), between, clock_text(n.secs - days * 86400), nanos_text(n.nanos))
+}
+
+fn has_code(fmt: &str, a: &str, b: &str) -> bool {
+    fmt.contains(a) || fmt.contains(b)
+}
+
+impl NaiveDateTime {
+    pub fn parse_from_str(s: &str, fmt: &str) -> Result<NaiveDateTime, ParseError> {
+        match datetime::parse(s, fmt) {
+            Ok(p) => {
+                if !has_code(fmt, "%H", "%T") && !fmt.contains("%R") {
+                    return Err(parse_error(format!("'{}' has no time of day", fmt)));
+                }
+                let c = p.civil;
+                let days = datetime::days_from_date(c.year, c.month, c.day);
+                Ok(NaiveDateTime { secs: days * 86400 + c.hour * 3600 + c.minute * 60 + c.second, nanos: c.nanos })
+            }
+            Err(why) => Err(parse_error(why)),
+        }
+    }
+    pub fn date(&self) -> NaiveDate { NaiveDate { days: floor_div(self.secs, 86400) } }
+    pub fn and_utc(&self) -> DateTime<Utc> { DateTime { secs: self.secs, nanos: self.nanos, off: 0, tz: Utc } }
+    pub fn and_local_timezone<Tz: TimeZone>(&self, tz: Tz) -> LocalResult<DateTime<Tz>> {
+        let n = NaiveDateTime { secs: self.secs, nanos: self.nanos };
+        tz.from_local_datetime(&n)
+    }
+    pub fn format(&self, fmt: &str) -> DelayedFormat {
+        let t = datetime::Time { secs: self.secs, nanos: self.nanos, offset: 0, is_utc: true, is_local: false };
+        formatted(&t, fmt)
+    }
+}
+
+impl Datelike for NaiveDateTime {
+    pub fn year(&self) -> i32 { year_of(floor_div(self.secs, 86400)) }
+    pub fn month(&self) -> u32 { month_of(floor_div(self.secs, 86400)) }
+    pub fn day(&self) -> u32 { day_of(floor_div(self.secs, 86400)) }
+    pub fn ordinal(&self) -> u32 { ordinal_of(floor_div(self.secs, 86400)) }
+    pub fn weekday(&self) -> Weekday { weekday_from(datetime::weekday_of_days(floor_div(self.secs, 86400))) }
+}
+
+impl Timelike for NaiveDateTime {
+    pub fn hour(&self) -> u32 { ((self.secs - floor_div(self.secs, 86400) * 86400) / 3600) as u32 }
+    pub fn minute(&self) -> u32 { ((self.secs - floor_div(self.secs, 86400) * 86400) / 60 % 60) as u32 }
+    pub fn second(&self) -> u32 { ((self.secs - floor_div(self.secs, 86400) * 86400) % 60) as u32 }
+    pub fn nanosecond(&self) -> u32 { self.nanos as u32 }
+}
+
+impl std::fmt::Display for NaiveDateTime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&naive_text(self, " ")) }
+}
+
+impl std::fmt::Debug for NaiveDateTime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&naive_text(self, "T")) }
+}
+
+impl std::ops::Add<TimeDelta> for NaiveDateTime {
+    type Output = NaiveDateTime;
+    pub fn add(self, d: TimeDelta) -> NaiveDateTime {
+        let sum = delta_ns(self.secs + d.secs, self.nanos + d.nanos);
+        naive_must(sum.secs, sum.nanos)
+    }
+}
+
+impl std::ops::Sub<TimeDelta> for NaiveDateTime {
+    type Output = NaiveDateTime;
+    pub fn sub(self, d: TimeDelta) -> NaiveDateTime {
+        let sum = delta_ns(self.secs - d.secs, self.nanos - d.nanos);
+        naive_must(sum.secs, sum.nanos)
+    }
+}
+
+impl std::ops::Add<Days> for NaiveDateTime {
+    type Output = NaiveDateTime;
+    pub fn add(self, d: Days) -> NaiveDateTime { naive_must(self.secs + d.n * 86400, self.nanos) }
+}
+
+impl std::ops::Sub<Days> for NaiveDateTime {
+    type Output = NaiveDateTime;
+    pub fn sub(self, d: Days) -> NaiveDateTime { naive_must(self.secs - d.n * 86400, self.nanos) }
+}
+
+impl std::ops::Sub<NaiveDateTime> for NaiveDateTime {
+    type Output = TimeDelta;
+    pub fn sub(self, o: NaiveDateTime) -> TimeDelta { delta_ns(self.secs - o.secs, self.nanos - o.nanos) }
+}
+
+/// What a local time stands for: one instant, two (the clock went back) or none (it went forward).
+pub enum LocalResult<T> {
+    Single(T),
+    Ambiguous(T, T),
+    Missing,
+}
+
+impl<T> LocalResult<T> {
+    pub fn single(self) -> Option<T> {
+        match self {
+            LocalResult::Single(t) => Some(t),
+            _ => None,
+        }
+    }
+    pub fn earliest(self) -> Option<T> {
+        match self {
+            LocalResult::Single(t) => Some(t),
+            LocalResult::Ambiguous(a, _b) => Some(a),
+            LocalResult::Missing => None,
+        }
+    }
+    pub fn latest(self) -> Option<T> {
+        match self {
+            LocalResult::Single(t) => Some(t),
+            LocalResult::Ambiguous(_a, b) => Some(b),
+            LocalResult::Missing => None,
+        }
+    }
+    pub fn unwrap(self) -> T {
+        match self {
+            LocalResult::Single(t) => t,
+            LocalResult::Ambiguous(_a, _b) => { panic!("chrono: ambiguous local time"); }
+            LocalResult::Missing => { panic!("chrono: no such local time"); }
+        }
+    }
+}
+
+/// The instants that show as one wall clock time: how many, and each with its offset.
+pub struct Instants {
+    pub count: i64,
+    pub first: i64,
+    pub first_off: i64,
+    pub second: i64,
+    pub second_off: i64,
+}
+
+pub trait TimeZone: Clone + Copy {
+    /// Seconds east of UTC at that instant.
+    pub fn offset_at(&self, secs: i64) -> i64;
+    pub fn instants_of(&self, wall: i64) -> Instants;
+    /// True for Utc, which `%Z` names UTC.
+    pub fn is_utc(&self) -> bool;
+
+    pub fn from_local_datetime(&self, local: &NaiveDateTime) -> LocalResult<DateTime<Self>> {
+        let i = self.instants_of(local.secs);
+        if i.count == 0 {
+            LocalResult::Missing
+        } else if i.count == 1 {
+            LocalResult::Single(DateTime { secs: i.first, nanos: local.nanos, off: i.first_off, tz: *self })
+        } else {
+            LocalResult::Ambiguous(DateTime { secs: i.first, nanos: local.nanos, off: i.first_off, tz: *self }, DateTime { secs: i.second, nanos: local.nanos, off: i.second_off, tz: *self })
+        }
+    }
+
+    pub fn with_ymd_and_hms(&self, year: i32, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> LocalResult<DateTime<Self>> {
+        match NaiveDate::from_ymd_opt(year, month, day) {
+            Some(date) => match date.and_hms_opt(hour, min, sec) {
+                Some(local) => self.from_local_datetime(&local),
+                None => LocalResult::Missing,
+            },
+            None => LocalResult::Missing,
+        }
+    }
+
+    pub fn timestamp_opt(&self, secs: i64, nsecs: u32) -> LocalResult<DateTime<Self>> {
+        if secs < FIRST || secs > LAST || nsecs as i64 >= G {
+            return LocalResult::Missing;
+        }
+        let off = self.offset_at(secs);
+        LocalResult::Single(DateTime { secs: secs, nanos: nsecs as i64, off: off, tz: *self })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Utc;
+
+
+/// The zone of this computer (the TZ variable or the system's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Local;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FixedOffset {
+    pub east: i64,
+}
+
+
+impl FixedOffset {
+    pub fn east_opt(secs: i32) -> Option<FixedOffset> {
+        if secs <= -86400 || secs >= 86400 { None } else { Some(FixedOffset { east: secs as i64 }) }
+    }
+    pub fn west_opt(secs: i32) -> Option<FixedOffset> { FixedOffset::east_opt(-secs) }
+    pub fn local_minus_utc(&self) -> i32 { self.east as i32 }
+}
+
+fn one_instant(wall: i64, off: i64) -> Instants {
+    Instants { count: 1, first: wall - off, first_off: off, second: 0, second_off: 0 }
+}
+
+impl TimeZone for Utc {
+    pub fn is_utc(&self) -> bool { true }
+    pub fn offset_at(&self, _secs: i64) -> i64 { 0 }
+    pub fn instants_of(&self, wall: i64) -> Instants { one_instant(wall, 0) }
+}
+
+impl TimeZone for FixedOffset {
+    pub fn is_utc(&self) -> bool { false }
+    pub fn offset_at(&self, _secs: i64) -> i64 { self.east }
+    pub fn instants_of(&self, wall: i64) -> Instants { one_instant(wall, self.east) }
+}
+
+impl TimeZone for Local {
+    pub fn is_utc(&self) -> bool { false }
+    pub fn offset_at(&self, secs: i64) -> i64 {
+        let t = datetime::from_unix(secs);
+        let l = datetime::to_local(&t);
+        l.offset
+    }
+    pub fn instants_of(&self, wall: i64) -> Instants {
+        let days = floor_div(wall, 86400);
+        let rest = wall - days * 86400;
+        let d = datetime::date_from_days(days);
+        let c = datetime::Civil { year: d.0, month: d.1, day: d.2, hour: rest / 3600, minute: rest / 60 % 60, second: rest % 60, nanos: 0 };
+        match datetime::resolve_local(&c) {
+            datetime::Local::Single(t) => Instants { count: 1, first: t.secs, first_off: t.offset, second: 0, second_off: 0 },
+            // chrono 0.4.45 orders the two by offset, not by time: after the clock went back, `earliest` is the later one.
+            datetime::Local::Ambiguous(a, b) => {
+                if a.offset <= b.offset {
+                    Instants { count: 2, first: a.secs, first_off: a.offset, second: b.secs, second_off: b.offset }
+                } else {
+                    Instants { count: 2, first: b.secs, first_off: b.offset, second: a.secs, second_off: a.offset }
+                }
+            }
+            datetime::Local::Missing => Instants { count: 0, first: 0, first_off: 0, second: 0, second_off: 0 },
+        }
+    }
+}
+
+impl Utc {
+    pub fn now() -> DateTime<Utc> {
+        let t = datetime::now_utc();
+        DateTime { secs: t.secs, nanos: t.nanos, off: 0, tz: Utc }
+    }
+}
+
+impl Local {
+    pub fn now() -> DateTime<Local> {
+        let t = datetime::now_local();
+        DateTime { secs: t.secs, nanos: t.nanos, off: t.offset, tz: Local }
+    }
+}
+
+pub enum SecondsFormat {
+    Secs,
+    Millis,
+    Micros,
+    Nanos,
+    AutoSi,
+}
+
+/// An instant, the offset it is shown with and the zone that gave the offset. Two of one zone type compare by instant.
+/// chrono also compares a DateTime<FixedOffset> with a DateTime<Utc>; UltraTerm never does, and here `with_timezone` comes first.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct DateTime<Tz> {
+    pub secs: i64,
+    pub nanos: i64,
+    pub off: i64,
+    pub tz: Tz,
+}
+
+impl DateTime<Utc> {
+    pub fn from_timestamp(secs: i64, nsecs: u32) -> Option<DateTime<Utc>> {
+        if secs < FIRST || secs > LAST || nsecs as i64 >= G {
+            return None;
+        }
+        Some(DateTime { secs: secs, nanos: nsecs as i64, off: 0, tz: Utc })
+    }
+    pub fn from_timestamp_millis(millis: i64) -> Option<DateTime<Utc>> {
+        let secs = floor_div(millis, 1000);
+        DateTime::<Utc>::from_timestamp(secs, ((millis - secs * 1000) * 1000000) as u32)
+    }
+}
+
+impl From<SystemTime> for DateTime<Utc> {
+    pub fn from(time: SystemTime) -> DateTime<Utc> {
+        let since = match time.duration_since(UNIX_EPOCH) {
+            Ok(after) => TimeDelta { secs: after.as_secs() as i64, nanos: after.subsec_nanos() as i64 },
+            Err(before) => { let d = before.duration(); delta_ns(-(d.as_secs() as i64), -(d.subsec_nanos() as i64)) }
+        };
+        DateTime { secs: since.secs, nanos: since.nanos, off: 0, tz: Utc }
+    }
+}
+
+impl From<SystemTime> for DateTime<Local> {
+    pub fn from(time: SystemTime) -> DateTime<Local> { DateTime::<Utc>::from(time).with_timezone(&Local) }
+}
+
+impl DateTime<FixedOffset> {
+    pub fn parse_from_rfc3339(s: &str) -> Result<DateTime<FixedOffset>, ParseError> {
+        match datetime::parse_rfc3339(s) {
+            Ok(t) => Ok(DateTime { secs: t.secs, nanos: t.nanos, off: t.offset, tz: FixedOffset { east: t.offset } }),
+            Err(why) => Err(parse_error(why)),
+        }
+    }
+    /// The text must name an offset (%z or %:z).
+    pub fn parse_from_str(s: &str, fmt: &str) -> Result<DateTime<FixedOffset>, ParseError> {
+        match datetime::parse_with_offset(s, fmt) {
+            Ok(t) => {
+                if fmt.ends_with("%z") && (s.ends_with("Z") || s.ends_with("z")) {
+                    return Err(parse_error(format!("'{}' has no numeric offset", s)));
+                }
+                Ok(DateTime { secs: t.secs, nanos: t.nanos, off: t.offset, tz: FixedOffset { east: t.offset } })
+            }
+            Err(why) => Err(parse_error(why)),
+        }
+    }
+}
+
+fn moved<Tz: TimeZone>(t: &DateTime<Tz>, secs: i64, nanos: i64) -> DateTime<Tz> {
+    let sum = delta_ns(secs, nanos);
+    if sum.secs < FIRST || sum.secs > LAST { panic!("chrono: date and time out of range"); }
+    let off = t.tz.offset_at(sum.secs);
+    DateTime { secs: sum.secs, nanos: sum.nanos, off: off, tz: t.tz }
+}
+
+impl<Tz: TimeZone> DateTime<Tz> {
+    pub fn timestamp(&self) -> i64 { self.secs }
+    pub fn timestamp_millis(&self) -> i64 { self.secs * 1000 + self.nanos / 1000000 }
+    pub fn timestamp_micros(&self) -> i64 { self.secs * 1000000 + self.nanos / 1000 }
+    pub fn timestamp_nanos_opt(&self) -> Option<i64> { self.secs.checked_mul(1000000000)?.checked_add(self.nanos) }
+    pub fn timestamp_subsec_millis(&self) -> u32 { (self.nanos / 1000000) as u32 }
+    pub fn timestamp_subsec_nanos(&self) -> u32 { self.nanos as u32 }
+    pub fn timezone(&self) -> Tz { self.tz }
+    pub fn naive_utc(&self) -> NaiveDateTime { NaiveDateTime { secs: self.secs, nanos: self.nanos } }
+    pub fn naive_local(&self) -> NaiveDateTime { NaiveDateTime { secs: self.secs + self.off, nanos: self.nanos } }
+    pub fn date_naive(&self) -> NaiveDate { NaiveDate { days: floor_div(self.secs + self.off, 86400) } }
+    pub fn with_timezone<T: TimeZone>(&self, tz: &T) -> DateTime<T> {
+        let off = tz.offset_at(self.secs);
+        DateTime { secs: self.secs, nanos: self.nanos, off: off, tz: *tz }
+    }
+    pub fn signed_duration_since<T: TimeZone>(self, other: DateTime<T>) -> TimeDelta { delta_ns(self.secs - other.secs, self.nanos - other.nanos) }
+    pub fn to_rfc3339(&self) -> String {
+        let t = datetime::Time { secs: self.secs, nanos: self.nanos, offset: self.off, is_utc: false, is_local: false };
+        datetime::to_rfc3339(&t)
+    }
+    pub fn to_rfc3339_opts(&self, secform: SecondsFormat, use_z: bool) -> String {
+        let t = datetime::Time { secs: self.secs, nanos: self.nanos, offset: self.off, is_utc: false, is_local: false };
+        match secform {
+            SecondsFormat::Secs => datetime::to_rfc3339_secs(&t, use_z),
+            SecondsFormat::Millis => datetime::to_rfc3339_millis(&t, use_z),
+            _ => {
+                let wall = self.secs + self.off;
+                let days = floor_div(wall, 86400);
+                let part = match secform {
+                    SecondsFormat::Micros => micros_text(self.nanos),
+                    SecondsFormat::Nanos => nine_text(self.nanos),
+                    _ => nanos_text(self.nanos),
+                };
+                let zone = if use_z && self.off == 0 { "Z".to_string() } else { offset_text(self.off) };
+                format!("{}T{}{}{}", date_text(days), clock_text(wall - days * 86400), part, zone)
+            }
+        }
+    }
+    pub fn format(&self, fmt: &str) -> DelayedFormat {
+        let zone = self.tz;
+        let t = datetime::Time { secs: self.secs, nanos: self.nanos, offset: self.off, is_utc: zone.is_utc(), is_local: false };
+        formatted(&t, fmt)
+    }
+}
+
+fn digits_text(n: i64, count: i64) -> String {
+    let mut rest = n;
+    let mut text = String::new();
+    for _i in 0..count {
+        text = format!("{}{}", rest % 10, text);
+        rest /= 10;
+    }
+    format!(".{}", text)
+}
+
+fn micros_text(nanos: i64) -> String { digits_text(nanos / 1000, 6) }
+fn nine_text(nanos: i64) -> String { digits_text(nanos, 9) }
+
+impl<Tz: TimeZone> Datelike for DateTime<Tz> {
+    pub fn year(&self) -> i32 { year_of(floor_div(self.secs + self.off, 86400)) }
+    pub fn month(&self) -> u32 { month_of(floor_div(self.secs + self.off, 86400)) }
+    pub fn day(&self) -> u32 { day_of(floor_div(self.secs + self.off, 86400)) }
+    pub fn ordinal(&self) -> u32 { ordinal_of(floor_div(self.secs + self.off, 86400)) }
+    pub fn weekday(&self) -> Weekday { weekday_from(datetime::weekday_of_days(floor_div(self.secs + self.off, 86400))) }
+}
+
+impl<Tz: TimeZone> Timelike for DateTime<Tz> {
+    pub fn hour(&self) -> u32 { self.naive_local().hour() }
+    pub fn minute(&self) -> u32 { self.naive_local().minute() }
+    pub fn second(&self) -> u32 { self.naive_local().second() }
+    pub fn nanosecond(&self) -> u32 { self.nanos as u32 }
+}
+
+impl<Tz: TimeZone + PartialEq + Eq> PartialOrd for DateTime<Tz> {
+    pub fn partial_cmp(&self, o: &DateTime<Tz>) -> Option<std::cmp::Ordering> { Some(self.cmp(o)) }
+}
+
+impl<Tz: TimeZone + PartialEq + Eq> Ord for DateTime<Tz> {
+    pub fn cmp(&self, o: &DateTime<Tz>) -> std::cmp::Ordering { (self.secs, self.nanos).cmp(&(o.secs, o.nanos)) }
+}
+
+fn zoned_text<Tz: TimeZone>(t: &DateTime<Tz>, between: &str, tail: &str) -> String {
+    let wall = NaiveDateTime { secs: t.secs + t.off, nanos: t.nanos };
+    let zone = t.tz;
+    let name = if zone.is_utc() { tail.to_string() } else { offset_text(t.off) };
+    let gap = if between == " " { " " } else { "" };
+    format!("{}{}{}", naive_text(&wall, between), gap, name)
+}
+
+impl Serialize for DateTime<Utc> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> { serializer.serialize_str(&self.to_rfc3339_opts(SecondsFormat::AutoSi, true)) }
+}
+impl<'de> Deserialize<'de> for DateTime<Utc> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        match DateTime::parse_from_rfc3339(&text) {
+            Ok(value) => Ok(value.with_timezone(&Utc)),
+            Err(e) => Err(serde::de::Error::custom(e)),
+        }
+    }
+}
+
+impl<Tz: TimeZone> std::fmt::Display for DateTime<Tz> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&zoned_text(self, " ", "UTC")) }
+}
+
+impl<Tz: TimeZone> std::fmt::Debug for DateTime<Tz> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&zoned_text(self, "T", "Z")) }
+}
+
+impl<Tz: TimeZone> std::ops::Add<TimeDelta> for DateTime<Tz> {
+    type Output = DateTime<Tz>;
+    pub fn add(self, d: TimeDelta) -> DateTime<Tz> { moved(&self, self.secs + d.secs, self.nanos + d.nanos) }
+}
+
+impl<Tz: TimeZone> std::ops::Sub<TimeDelta> for DateTime<Tz> {
+    type Output = DateTime<Tz>;
+    pub fn sub(self, d: TimeDelta) -> DateTime<Tz> { moved(&self, self.secs - d.secs, self.nanos - d.nanos) }
+}
+
+impl<Tz: TimeZone> std::ops::Sub<DateTime<Tz>> for DateTime<Tz> {
+    type Output = TimeDelta;
+    pub fn sub(self, o: DateTime<Tz>) -> TimeDelta { delta_ns(self.secs - o.secs, self.nanos - o.nanos) }
+}
+
+impl<Tz: TimeZone> std::ops::AddAssign<TimeDelta> for DateTime<Tz> {
+    pub fn add_assign(&mut self, d: TimeDelta) {
+        let n = moved(self, self.secs + d.secs, self.nanos + d.nanos);
+        self.secs = n.secs;
+        self.nanos = n.nanos;
+        self.off = n.off;
+    }
+}
+
+impl<Tz: TimeZone> std::ops::SubAssign<TimeDelta> for DateTime<Tz> {
+    pub fn sub_assign(&mut self, d: TimeDelta) {
+        let n = moved(self, self.secs - d.secs, self.nanos - d.nanos);
+        self.secs = n.secs;
+        self.nanos = n.nanos;
+        self.off = n.off;
+    }
+}
+
+#[cfg(test)]
+mod serde_tests {
+    use super::*;
+    #[test]
+    fn json_is_rfc3339_in_utc() {
+        let at: DateTime<Utc> = serde_json::from_str("\"2026-07-30T14:03:05.120+02:00\"").unwrap();
+        assert_eq!(serde_json::to_string(&at).unwrap(), "\"2026-07-30T12:03:05.120Z\"");
+        assert_eq!(at.timestamp_nanos_opt(), Some(1785412985120000000));
+        assert!(serde_json::from_str::<DateTime<Utc>>("\"yesterday\"").is_err());
+    }
+}

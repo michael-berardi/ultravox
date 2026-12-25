@@ -1,0 +1,12 @@
+[package]
+name = "keychain"
+version = "1.0.0"
+description = "Passwords and secrets in the macOS Keychain: read, save and delete by service and account."
+license = "Apache-2.0"
+
+[dependencies]
+
+[build]
+macos_c_sources = ["c/keychain.c"]
+macos_frameworks = ["Security", "CoreFoundation"]
+c_flags = ["-Wno-deprecated-declarations"]

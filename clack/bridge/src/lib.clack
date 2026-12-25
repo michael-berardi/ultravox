@@ -1,0 +1,675 @@
+//! What UltraVox needs of macOS.
+//!
+//! In Clack it goes through c/bridge.c; tools/bridge.py builds the Swift library into lib/.
+//!
+//! This crate exposes macOS-only platform capabilities (AX caret positioning,
+//! CGEvent paste, modifier-only hotkey taps, nonactivating indicator windows,
+//! and FluidAudio speech synthesis) to Clack via a small Swift static
+//! library. The corresponding Swift source lives in
+//! `native/UltraVoxMacOSBridge/Sources/UltraVoxMacOSBridge`.
+//!
+//! Native calls use explicit success values so the desktop shell can surface
+//! permission, shortcut-registration, insertion, and synthesis failures.
+//!
+//! License: MIT (see /LICENSE in the repository root)
+
+use std::sync::Mutex;
+#[cfg(test)]
+use std::time::Instant;
+
+extern "C" {
+    #[axiom]
+    fn uvb_version(out: &mut String);
+    #[axiom]
+    fn uvb_begin_latency_activity(reason: &str) -> i64;
+    #[axiom]
+    fn ultravox_macos_bridge_end_latency_activity(token: i64) -> i32;
+    #[axiom]
+    fn ultravox_macos_bridge_is_accessibility_trusted(prompt: i32) -> i32;
+    #[axiom]
+    fn ultravox_macos_bridge_microphone_authorization_status() -> i32;
+    #[axiom]
+    fn ultravox_macos_bridge_request_microphone_access() -> i32;
+    #[axiom]
+    fn ultravox_macos_bridge_request_microphone_access_outcome() -> i32;
+    #[axiom]
+    fn uvb_main_bundle_identity(out: &mut String);
+    #[axiom]
+    fn ultravox_macos_bridge_screen_recording_authorization_status() -> i32;
+    #[axiom]
+    fn ultravox_macos_bridge_request_screen_recording_access() -> i32;
+    #[axiom]
+    fn uvb_start_meeting_capture(path: &str, include_microphone: i32, error: &mut String) -> i32;
+    #[axiom]
+    fn uvb_stop_meeting_capture(path: &mut String, error: &mut String) -> i32;
+    #[axiom]
+    fn ultravox_macos_bridge_get_caret_position(x: &mut f64, y: &mut f64) -> i32;
+    #[axiom]
+    fn ultravox_macos_bridge_capture_insertion_target(x: &mut f64, y: &mut f64) -> i32;
+    #[axiom]
+    fn ultravox_macos_bridge_clear_insertion_target();
+    #[axiom]
+    fn uvb_frontmost(out: &mut String) -> bool;
+    #[axiom]
+    fn uvb_paste_text(text: &str) -> i32;
+    #[axiom]
+    fn uvb_start_modifier_hotkey(modifier: &str) -> i32;
+    #[axiom]
+    fn ultravox_macos_bridge_stop_modifier_hotkey() -> i32;
+    #[axiom]
+    fn uvb_start_key_combination_hotkey(combo: &str, hold_to_record: i32) -> i32;
+    #[axiom]
+    fn ultravox_macos_bridge_stop_key_combination_hotkey() -> i32;
+    #[axiom]
+    fn uvb_start_meeting_hotkey(combo: &str) -> i32;
+    #[axiom]
+    fn ultravox_macos_bridge_stop_meeting_hotkey() -> i32;
+    #[axiom]
+    fn ultravox_macos_bridge_show_indicator(x: f64, y: f64) -> i32;
+    #[axiom]
+    fn uvb_set_indicator_state(state: &str) -> i32;
+    #[axiom]
+    fn ultravox_macos_bridge_hide_indicator() -> i32;
+    #[axiom]
+    fn uvb_tts_clone(reference: &str, output: &str, error: &mut String) -> i32;
+    #[axiom]
+    fn uvb_tts_synthesize(text: &str, embeddings: &str, builtin: &str, language: &str, int8: i32, output: &str, error: &mut String) -> i32;
+    #[axiom]
+    fn uvb_tts_prepare(language: &str, int8: i32, error: &mut String) -> i32;
+    #[axiom]
+    fn uvb_listen(kind: i64);
+    #[axiom]
+    fn uvb_next(event: &mut i32, text: &mut String) -> i64;
+    #[axiom]
+    fn uvb_pretend(kind: i64, event: i32, text: &str);
+}
+
+// ---- What the library reports: hotkeys and a failed meeting recording ----
+
+const KEY: i64 = 1;
+const MEETING_KEY: i64 = 2;
+const CAPTURE_FAILED: i64 = 3;
+
+struct Listeners {
+    running: bool,
+    key: Option<fn(i32, String)>,
+    meeting_key: Option<fn(i32, String)>,
+    capture_failed: Option<fn(String)>,
+}
+static LISTENERS: Mutex<Listeners> = Mutex::new(Listeners {
+    running: false,
+    key: None,
+    meeting_key: None,
+    capture_failed: None,
+});
+
+/// One thread hands on the reports in the order in which they came. It lives as long as the app.
+fn deliver() {
+    loop {
+        let mut event = 0i32;
+        let mut text = String::new();
+        let kind = unsafe { uvb_next(&mut event, &mut text) };
+        let (key, meeting_key, capture_failed) = {
+            let all = LISTENERS.lock().unwrap();
+            (all.key, all.meeting_key, all.capture_failed)
+        };
+        if kind == KEY {
+            if let Some(call) = key { call(event, text); }
+        } else if kind == MEETING_KEY {
+            if let Some(call) = meeting_key { call(event, text); }
+        } else if let Some(call) = capture_failed {
+            call(text);
+        }
+    }
+}
+fn listen(kind: i64) {
+    let start = {
+        let mut all = LISTENERS.lock().unwrap();
+        let start = !all.running;
+        all.running = true;
+        start
+    };
+    if start {
+        std::thread::spawn(move || deliver());
+    }
+    unsafe { uvb_listen(kind) }
+}
+
+/// Returns the bridge version string.
+pub fn version() -> String {
+    let mut out = String::new();
+    unsafe { uvb_version(&mut out) };
+    out
+}
+
+/// Current macOS microphone authorization for this process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicrophoneAuthorizationStatus {
+    NotDetermined,
+    Authorized,
+    Denied,
+    Restricted,
+}
+
+pub fn microphone_authorization_status() -> MicrophoneAuthorizationStatus {
+    microphone_status_from_native(unsafe {
+        ultravox_macos_bridge_microphone_authorization_status()
+    })
+}
+
+fn microphone_status_from_native(value: i32) -> MicrophoneAuthorizationStatus {
+    match value {
+        0 => MicrophoneAuthorizationStatus::NotDetermined,
+        1 => MicrophoneAuthorizationStatus::Authorized,
+        2 => MicrophoneAuthorizationStatus::Denied,
+        _ => MicrophoneAuthorizationStatus::Restricted,
+    }
+}
+
+/// Requests microphone access when authorization has not yet been decided.
+pub fn request_microphone_access() -> bool {
+    unsafe { ultravox_macos_bridge_request_microphone_access() != 0 }
+}
+
+/// Detailed explicit-request outcome; pending and timeout are not denials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicrophoneRequestOutcome {
+    Pending,
+    Authorized,
+    Denied,
+    Restricted,
+    TimedOut,
+}
+
+fn microphone_request_outcome_from_native(value: i32) -> MicrophoneRequestOutcome {
+    match value {
+        1 => MicrophoneRequestOutcome::Authorized,
+        2 => MicrophoneRequestOutcome::Denied,
+        3 => MicrophoneRequestOutcome::Restricted,
+        4 => MicrophoneRequestOutcome::TimedOut,
+        _ => MicrophoneRequestOutcome::Pending,
+    }
+}
+
+pub fn request_microphone_access_outcome() -> MicrophoneRequestOutcome {
+    microphone_request_outcome_from_native(unsafe {
+        ultravox_macos_bridge_request_microphone_access_outcome()
+    })
+}
+
+/// Read-only Bundle.main identity from the calling GUI, not a helper process.
+/// The caller must validate the fixed JSON schema and bound its metadata.
+pub fn main_bundle_identity_json() -> Option<String> {
+    let mut value = String::new();
+    unsafe { uvb_main_bundle_identity(&mut value) };
+    (!value.is_empty() && value.len() <= 16 * 1024).then_some(value)
+}
+
+/// Read live status; this never requests consent.
+pub fn microphone_recording_readiness() -> Result<(), &'static str> {
+    microphone_recording_readiness_for(microphone_authorization_status())
+}
+
+fn microphone_recording_readiness_for(
+    status: MicrophoneAuthorizationStatus,
+) -> Result<(), &'static str> {
+    match status {
+        MicrophoneAuthorizationStatus::Authorized => Ok(()),
+        MicrophoneAuthorizationStatus::NotDetermined => Err(
+            "UltraVox doesn't have microphone access yet. Allow it from the permission screen or in System Settings > Privacy & Security > Microphone.",
+        ),
+        MicrophoneAuthorizationStatus::Denied => Err(
+            "Microphone access is turned off for UltraVox. Turn it on in System Settings > Privacy & Security > Microphone.",
+        ),
+        MicrophoneAuthorizationStatus::Restricted => Err(
+            "macOS is restricting microphone access on this Mac, so UltraVox can't record.",
+        ),
+    }
+}
+
+/// Runtime Screen Recording preflight; TCC database rows are not authoritative.
+pub fn screen_recording_authorized() -> bool {
+    unsafe { ultravox_macos_bridge_screen_recording_authorization_status() != 0 }
+}
+
+/// Requests Screen Recording access after an explicit user action.
+pub fn request_screen_recording_access() -> bool {
+    unsafe { ultravox_macos_bridge_request_screen_recording_access() != 0 }
+}
+
+/// Starts a ScreenCaptureKit recording with system audio and optional microphone audio.
+pub fn start_meeting_capture(
+    path: &std::path::Path,
+    include_microphone: bool,
+) -> Result<(), String> {
+    let mut error = String::new();
+    let result = unsafe {
+        uvb_start_meeting_capture(&path.to_string_lossy(), include_microphone as i32, &mut error)
+    };
+    if result != 0 {
+        Ok(())
+    } else if error.is_empty() {
+        Err("meeting capture could not start".to_string())
+    } else {
+        Err(error)
+    }
+}
+
+/// Stops meeting capture, finalizes the recording, and returns its audio-only file.
+pub fn stop_meeting_capture() -> Result<std::path::PathBuf, String> {
+    let mut output_path = String::new();
+    let mut error = String::new();
+    let result = unsafe { uvb_stop_meeting_capture(&mut output_path, &mut error) };
+    if result != 0 && !output_path.is_empty() {
+        Ok(output_path.into())
+    } else if error.is_empty() {
+        Err("meeting capture could not stop".to_string())
+    } else {
+        Err(error)
+    }
+}
+
+/// Registers a callback for asynchronous meeting recording failures.
+///
+/// The callback runs on the thread that hands on the reports and must return soon.
+pub fn set_meeting_capture_failure_callback(callback: fn(String)) {
+    LISTENERS.lock().unwrap().capture_failed = Some(callback);
+    listen(CAPTURE_FAILED);
+}
+
+/// Checks whether this process has macOS Accessibility access. When `prompt`
+/// is true, macOS may show the standard permission prompt.
+pub fn is_accessibility_trusted(prompt: bool) -> bool {
+    unsafe { ultravox_macos_bridge_is_accessibility_trusted(prompt as i32) != 0 }
+}
+
+/// Queries the current caret position via macOS Accessibility APIs.
+///
+/// Returns `(x, y, found)` where `found` is non-zero when the position could be
+/// read from the focused accessibility element.
+pub fn get_caret_position() -> (f64, f64, i32) {
+    unsafe {
+        let mut x: f64 = 0.0;
+        let mut y: f64 = 0.0;
+        let found = ultravox_macos_bridge_get_caret_position(&mut x, &mut y);
+        (x, y, found)
+    }
+}
+
+/// Captures the focused insertion target and returns the best indicator point.
+/// `has_target` is false when Accessibility access is unavailable or no focused
+/// UI element can be read; the coordinates then fall back to the mouse.
+pub fn capture_insertion_target() -> (f64, f64, bool) {
+    unsafe {
+        let mut x: f64 = 0.0;
+        let mut y: f64 = 0.0;
+        let has_target = ultravox_macos_bridge_capture_insertion_target(&mut x, &mut y) != 0;
+        (x, y, has_target)
+    }
+}
+
+/// Releases the focused insertion target retained for the active recording.
+pub fn clear_insertion_target() {
+    unsafe { ultravox_macos_bridge_clear_insertion_target() }
+}
+
+/// Returns the bundle identifier of the frontmost application through
+/// NSWorkspace, or `None` when unavailable or unknown.
+pub fn frontmost_application_bundle_id() -> Option<String> {
+    let mut value = String::new();
+    if unsafe { uvb_frontmost(&mut value) } { Some(value) } else { None }
+}
+
+/// Pastes `text` into the target captured at recording start. The native bridge
+/// first tries direct AX insertion, then falls back to restoring the target
+/// focus and posting Cmd+V while preserving the previous clipboard contents.
+/// Returns a non-zero value on success.
+pub fn paste_text(text: &str) -> i32 {
+    unsafe { uvb_paste_text(text) }
+}
+
+/// Starts a modifier-only hotkey tap for a physical modifier key.
+///
+/// Supported modifiers are `leftOption`, `rightOption`, and `rightCommand`.
+/// The native layer treats `leftShift`, `rightShift`, `shift`, and `none` as
+/// disabled so that Shift cannot be used as a modifier-only recording trigger.
+/// Returns a non-zero value on success and `0` / `-1` on failure or when the
+/// requested modifier is not supported.
+pub fn start_modifier_hotkey(modifier: &str) -> i32 {
+    unsafe { uvb_start_modifier_hotkey(modifier) }
+}
+
+/// Stops the active modifier-only hotkey tap.
+pub fn stop_modifier_hotkey() -> i32 {
+    unsafe { ultravox_macos_bridge_stop_modifier_hotkey() }
+}
+
+/// Registers a key combination hotkey (e.g. "Option+Backtick") and, when
+/// `hold_to_record` is true, reports key-down / key-up events through the
+/// callback registered via [`set_key_combination_callback`].
+pub fn start_key_combination_hotkey(combo: &str, hold_to_record: bool) -> i32 {
+    unsafe { uvb_start_key_combination_hotkey(combo, hold_to_record as i32) }
+}
+
+/// Stops the key combination hotkey tap.
+pub fn stop_key_combination_hotkey() -> i32 {
+    unsafe { ultravox_macos_bridge_stop_key_combination_hotkey() }
+}
+
+/// Registers a callback that receives key-down (0) and key-up (1) events
+/// from the macOS key-combination hotkey tap.
+///
+/// The callback runs on the thread that hands on the reports, one after the other, and must not block.
+pub fn set_key_combination_callback(callback: fn(i32, String)) {
+    LISTENERS.lock().unwrap().key = Some(callback);
+    listen(KEY);
+}
+
+/// Registers the global shortcut used to toggle meeting mode.
+pub fn start_meeting_hotkey(combo: &str) -> i32 {
+    unsafe { uvb_start_meeting_hotkey(combo) }
+}
+
+/// Stops the meeting-mode hotkey tap.
+pub fn stop_meeting_hotkey() -> i32 {
+    unsafe { ultravox_macos_bridge_stop_meeting_hotkey() }
+}
+
+/// Registers the meeting-mode key-down callback.
+pub fn set_meeting_hotkey_callback(callback: fn(i32, String)) {
+    LISTENERS.lock().unwrap().meeting_key = Some(callback);
+    listen(MEETING_KEY);
+}
+
+/// Shows a nonactivating indicator panel near the given point.
+///
+/// Returns a non-zero value on success. The native implementation creates an
+/// `NSPanel` with `.nonactivatingPanel` behavior; it does not require or steal
+/// foreground activation.
+pub fn show_indicator(x: f64, y: f64) -> i32 {
+    unsafe { ultravox_macos_bridge_show_indicator(x, y) }
+}
+
+/// Updates the visible nonactivating indicator state.
+pub fn set_indicator_state(state: &str) -> i32 {
+    unsafe { uvb_set_indicator_state(state) }
+}
+
+/// Keeps macOS from App Napping UltraVox while held. A hidden app is napped,
+/// which starves the audio writer thread until the capture buffer overflows;
+/// recording and transcription hold one of these for their whole lifetime.
+#[derive(Debug)]
+pub struct LatencyActivity {
+    token: i64,
+}
+
+impl LatencyActivity {
+    pub fn begin(reason: &str) -> Self {
+        let token = unsafe { uvb_begin_latency_activity(&reason.replace('\0', " ")) };
+        Self { token }
+    }
+}
+
+impl Drop for LatencyActivity {
+    fn drop(&mut self) {
+        if unsafe { ultravox_macos_bridge_end_latency_activity(self.token) } != 1 {
+            eprintln!("UltraVox latency activity {} was already ended", self.token);
+        }
+    }
+}
+
+/// Hides the nonactivating indicator panel.
+pub fn hide_indicator() -> i32 {
+    unsafe { ultravox_macos_bridge_hide_indicator() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_microphone_mapping_and_readiness_are_precise() {
+        for (raw, status) in [
+            (0, MicrophoneAuthorizationStatus::NotDetermined),
+            (1, MicrophoneAuthorizationStatus::Authorized),
+            (2, MicrophoneAuthorizationStatus::Denied),
+            (3, MicrophoneAuthorizationStatus::Restricted),
+        ] {
+            assert_eq!(microphone_status_from_native(raw), status);
+            assert_eq!(microphone_recording_readiness_for(status).is_ok(), raw == 1);
+        }
+        let pending =
+            microphone_recording_readiness_for(MicrophoneAuthorizationStatus::NotDetermined)
+                .unwrap_err();
+        assert!(pending.contains("doesn't have microphone access yet"));
+        assert!(!pending.contains("turned off"));
+        assert!(!pending.contains("unresolved"));
+        assert_eq!(
+            microphone_request_outcome_from_native(0),
+            MicrophoneRequestOutcome::Pending
+        );
+        assert_eq!(
+            microphone_request_outcome_from_native(4),
+            MicrophoneRequestOutcome::TimedOut
+        );
+        assert_eq!(
+            microphone_request_outcome_from_native(2),
+            MicrophoneRequestOutcome::Denied
+        );
+        assert_eq!(
+            microphone_request_outcome_from_native(3),
+            MicrophoneRequestOutcome::Restricted
+        );
+        assert_eq!(
+            microphone_request_outcome_from_native(1),
+            MicrophoneRequestOutcome::Authorized
+        );
+    }
+
+    static HEARD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    fn heard_key(event: i32, combo: String) {
+        HEARD.lock().unwrap().push(format!("key {event} {combo}"));
+    }
+    fn heard_meeting(event: i32, combo: String) {
+        HEARD.lock().unwrap().push(format!("meeting {event} {combo}"));
+    }
+    fn heard_failure(why: String) {
+        HEARD.lock().unwrap().push(why);
+    }
+
+    /// Nothing is registered with the system: the C layer pretends that the library called.
+    #[test]
+    fn reports_arrive_in_order() {
+        set_key_combination_callback(heard_key);
+        set_meeting_hotkey_callback(heard_meeting);
+        set_meeting_capture_failure_callback(heard_failure);
+        for _ in 0..100 {
+            unsafe {
+                uvb_pretend(KEY, 0, "Option+Backtick");
+                uvb_pretend(KEY, 1, "Option+Backtick");
+                uvb_pretend(MEETING_KEY, 0, "");
+                uvb_pretend(CAPTURE_FAILED, 0, "display gone");
+            }
+        }
+        let start = Instant::now();
+        while HEARD.lock().unwrap().len() < 400 {
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let all = HEARD.lock().unwrap().clone();
+        for part in all.chunks(4) {
+            assert_eq!(part.join("|"), "key 0 Option+Backtick|key 1 Option+Backtick|meeting 0 |display gone");
+        }
+    }
+
+    #[test]
+    fn test_version_returns_non_empty() {
+        let v = version();
+        assert!(!v.is_empty(), "version string should not be empty");
+    }
+
+    #[test]
+    fn test_microphone_authorization_status_returns_known_value() {
+        assert!(matches!(
+            microphone_authorization_status(),
+            MicrophoneAuthorizationStatus::NotDetermined
+                | MicrophoneAuthorizationStatus::Authorized
+                | MicrophoneAuthorizationStatus::Denied
+                | MicrophoneAuthorizationStatus::Restricted
+        ));
+    }
+
+    #[test]
+    #[ignore = "Interactive caret lookup requires a UI runloop and can hang in headless tests"]
+    fn test_caret_bridge_returns_signal() {
+        let (_x, _y, found) = get_caret_position();
+        // Without accessibility focus in a test environment this will usually
+        // be 0, but the bridge must return a well-formed result.
+        assert!(found == 0 || found == 1);
+    }
+
+    #[test]
+    #[ignore = "Interactive native paste requires a UI runloop and can hang in headless tests"]
+    fn test_paste_text_bridge_returns_code() {
+        let result = paste_text("hello");
+        // In a headless / non-focusing test environment the real paste may
+        // return 0; we only verify the bridge does not panic and returns a code.
+        assert!(result >= -1);
+    }
+
+    #[test]
+    #[ignore = "Interactive event taps must be registered on a running macOS UI runloop"]
+    fn test_key_combination_can_be_registered() {
+        let result = start_key_combination_hotkey("Option+Backtick", true);
+        assert!(
+            result >= 0,
+            "key combination hotkey should register without crashing"
+        );
+        let stopped = stop_key_combination_hotkey();
+        assert!(stopped >= 0);
+    }
+}
+
+/// Voice conditioning used for on-device PocketTTS synthesis.
+#[derive(Debug, Clone)]
+pub enum TtsVoiceRef {
+    Cloned(std::path::PathBuf),
+    Builtin(String),
+}
+
+fn tts_text(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() {
+        return Err("PocketTTS input must not be empty".into());
+    }
+    if value.contains('\0') {
+        return Err("PocketTTS input contains an invalid null byte".into());
+    }
+    Ok(value.to_string())
+}
+
+fn tts_path(path: &std::path::Path) -> Result<String, String> {
+    let text = path.to_string_lossy().to_string();
+    if text.is_empty() {
+        return Err("PocketTTS path must not be empty".into());
+    }
+    if text.contains('\0') {
+        return Err("PocketTTS path contains an invalid null byte".into());
+    }
+    Ok(text)
+}
+
+fn tts_result(status: i32, message: String) -> Result<(), String> {
+    if status == 0 {
+        Ok(())
+    } else if message.is_empty() {
+        Err(format!("PocketTTS failed (status {status})"))
+    } else {
+        Err(message)
+    }
+}
+
+/// Clone a reference recording; FluidAudio resamples to 24kHz mono and keeps the first 10 seconds.
+pub fn tts_clone_voice(
+    ref_wav: &std::path::Path,
+    out_embeddings: &std::path::Path,
+) -> Result<(), String> {
+    let reference = tts_path(ref_wav)?;
+    let output = tts_path(out_embeddings)?;
+    let mut error = String::new();
+    let status = unsafe { uvb_tts_clone(&reference, &output, &mut error) };
+    tts_result(status, error)
+}
+
+/// Synthesize a WAV atomically using a builtin or saved cloned voice.
+pub fn tts_synthesize(
+    text: &str,
+    voice: &TtsVoiceRef,
+    language: &str,
+    use_int8: bool,
+    out_wav: &std::path::Path,
+) -> Result<(), String> {
+    let text = tts_text(text)?;
+    let language = tts_text(language)?;
+    let output = tts_path(out_wav)?;
+    let (embeddings, builtin) = match voice {
+        TtsVoiceRef::Cloned(path) => (tts_path(path)?, String::new()),
+        TtsVoiceRef::Builtin(name) => (String::new(), tts_text(name)?),
+    };
+    let mut error = String::new();
+    let status = unsafe {
+        uvb_tts_synthesize(&text, &embeddings, &builtin, &language, use_int8 as i32, &output, &mut error)
+    };
+    tts_result(status, error)
+}
+
+/// Download (on first use) and initialize the requested language/precision models.
+pub fn tts_prepare_models(language: &str, use_int8: bool) -> Result<(), String> {
+    let language = tts_text(language)?;
+    let mut error = String::new();
+    let status = unsafe { uvb_tts_prepare(&language, use_int8 as i32, &mut error) };
+    tts_result(status, error)
+}
+
+#[cfg(test)]
+mod tts_tests {
+    use super::*;
+
+    /// By hand: it needs the voice models.
+    #[test]
+    #[ignore = "Downloads PocketTTS models and runs real on-device inference"]
+    fn tts_clone_synthesize_smoke() {
+        let start = Instant::now();
+        let directory = std::path::Path::new("/tmp/vs-test");
+        std::fs::create_dir_all(directory).unwrap();
+        let reference = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test/fixtures/jfk-short.wav");
+        let embeddings = directory.join("jfk.bin");
+        tts_clone_voice(&reference, &embeddings).unwrap();
+        eprintln!("Clone completed in {:?}", start.elapsed());
+        let output = directory.join("out.wav");
+        tts_synthesize(
+            "Hello from UltraVox Voice Studio.",
+            &TtsVoiceRef::Cloned(embeddings),
+            "english",
+            false,
+            &output,
+        )
+        .unwrap();
+        let wav = std::fs::read(output).unwrap();
+        assert!(wav.len() > 44 + 24000);
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        eprintln!(
+            "Clone and synthesis completed in {:?}; {} WAV bytes",
+            start.elapsed(),
+            wav.len()
+        );
+    }
+
+    #[test]
+    fn tts_rejects_invalid_inputs() {
+        assert!(tts_text("  ").is_err());
+        assert!(tts_text("a\0b").is_err());
+        assert!(tts_path(std::path::Path::new("")).is_err());
+    }
+}

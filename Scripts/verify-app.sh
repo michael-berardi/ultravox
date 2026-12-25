@@ -29,6 +29,13 @@ for retired_path in \
     exit 1
   fi
 done
+# What a Rust program, its crates or Tauri leave in a binary. The page's address stays tauri://localhost, because its saved data hangs on it.
+while IFS= read -r program; do
+  if LC_ALL=C grep -aEq 'rust_begin_unwind|rust_eh_personality|/rustc/[0-9a-f]{40}/|\.cargo/registry/|__TAURI|@tauri-apps' "$program"; then
+    echo "Rust or Tauri is in the app: ${program#"$APP_PATH"/}" >&2
+    exit 1
+  fi
+done < <(find "$APP_PATH/Contents" -type f)
 SCREEN_CAPTURE_USAGE="$(/usr/libexec/PlistBuddy -c 'Print :NSScreenCaptureUsageDescription' "$INFO_PLIST" 2>/dev/null || true)"
 [[ "$SCREEN_CAPTURE_USAGE" == *"UltraVox"* ]] || {
   echo "Screen Recording usage description must identify UltraVox." >&2

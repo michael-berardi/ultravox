@@ -1,0 +1,10 @@
+[package]
+name = "syscrypto"
+version = "1.0.0"
+description = "Secure random bytes, SHA-256, HMAC, HKDF and base64url on the macOS system libraries."
+license = "Apache-2.0"
+
+[dependencies]
+
+[build]
+macos_c_sources = ["c/crypto.c"]

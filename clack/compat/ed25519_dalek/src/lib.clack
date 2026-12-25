@@ -1,0 +1,106 @@
+//! The part of ed25519-dalek 2 that UltraTerm uses, under the same names, and rand_core's `OsRng`. Signing and verifying are
+//! libsodium's (`sodium`), random bytes are the system's (`syscrypto`). RFC 8032 signatures, so both give the same bytes.
+//!
+//! One difference from the crate: `verify` is as strict as `verify_strict` (it also refuses keys and an R of small order).
+//! `VerifyingKey::from_bytes` checks via libsodium that the bytes encode a canonical point on the curve.
+
+/// The crate `rand_core`, as far as UltraTerm goes; tools/port.py writes this path for it.
+pub mod rand_core {
+    /// The system's random source.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct OsRng;
+}
+
+/// What `Signature::from_slice` and `verify` fail with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SignatureError;
+impl std::fmt::Display for SignatureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("signature error") }
+}
+impl std::error::Error for SignatureError {}
+
+pub trait Signer {
+    fn sign(&self, message: &[u8]) -> Signature;
+}
+pub trait Verifier {
+    fn verify(&self, message: &[u8], signature: &Signature) -> Result<(), SignatureError>;
+}
+
+/// R and S.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Signature {
+    bytes: [u8; 64],
+}
+impl Signature {
+    pub fn from_bytes(bytes: &[u8; 64]) -> Signature { Signature { bytes: *bytes } }
+    pub fn from_slice(bytes: &[u8]) -> Result<Signature, SignatureError> {
+        if bytes.len() != 64 { return Err(SignatureError); }
+        let mut all = [0u8; 64];
+        all.copy_from_slice(bytes);
+        Ok(Signature { bytes: all })
+    }
+    pub fn to_bytes(&self) -> [u8; 64] { self.bytes }
+    pub fn to_vec(&self) -> Vec<u8> { self.bytes.to_vec() }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifyingKey {
+    bytes: [u8; 32],
+}
+extern "C" {
+    #[axiom]
+    fn clk_ed25519_is_valid_key(bytes: &Vec<u8>) -> bool;
+}
+
+impl VerifyingKey {
+    pub fn from_bytes(bytes: &[u8; 32]) -> Result<VerifyingKey, SignatureError> {
+        let raw = bytes.to_vec();
+        if !unsafe { clk_ed25519_is_valid_key(&raw) } {
+            return Err(SignatureError);
+        }
+        Ok(VerifyingKey { bytes: *bytes })
+    }
+    pub fn to_bytes(&self) -> [u8; 32] { self.bytes }
+    pub fn as_bytes(&self) -> &[u8; 32] { &self.bytes }
+    pub fn verify_strict(&self, message: &[u8], signature: &Signature) -> Result<(), SignatureError> {
+        if sodium::ed25519_verify(&self.bytes.to_vec(), &message.to_vec(), &signature.bytes.to_vec()) { Ok(()) } else { Err(SignatureError) }
+    }
+}
+impl Verifier for VerifyingKey {
+    fn verify(&self, message: &[u8], signature: &Signature) -> Result<(), SignatureError> { self.verify_strict(message, signature) }
+}
+
+/// A 32-byte seed, the private key of RFC 8032. It is overwritten when the key goes out of use.
+#[derive(Clone)]
+pub struct SigningKey {
+    seed: Vec<u8>,
+}
+impl SigningKey {
+    pub fn from_bytes(bytes: &[u8; 32]) -> SigningKey { SigningKey { seed: bytes.to_vec() } }
+
+    /// Stops the program if the system has no random bytes, as the crate's `OsRng` does.
+    pub fn generate(_rng: &mut rand_core::OsRng) -> SigningKey { SigningKey { seed: syscrypto::random_bytes(32).expect("random bytes") } }
+
+    pub fn to_bytes(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&self.seed);
+        out
+    }
+
+    pub fn verifying_key(&self) -> VerifyingKey {
+        // It fails only for a seed that is not 32 bytes, and every seed here is.
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&sodium::ed25519_public_key(&self.seed).unwrap());
+        VerifyingKey { bytes: out }
+    }
+}
+impl Signer for SigningKey {
+    fn sign(&self, message: &[u8]) -> Signature {
+        let mut out = [0u8; 64];
+        out.copy_from_slice(&sodium::ed25519_sign(&self.seed, &message.to_vec()).unwrap());
+        Signature { bytes: out }
+    }
+}
+impl Drop for SigningKey {
+    fn drop(&mut self) { sodium::wipe(&mut self.seed); }
+}

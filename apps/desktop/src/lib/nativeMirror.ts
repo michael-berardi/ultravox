@@ -1,5 +1,5 @@
 type Seed = { storage: Record<string, string> };
-/* eslint-disable @typescript-eslint/no-explicit-any -- IPC seam: preserves Tauri's generic invoke signature */
+/* eslint-disable @typescript-eslint/no-explicit-any -- IPC seam: any command, any arguments */
 type InvokeFn = <T>(cmd: string, args?: any, options?: any) => Promise<T>;
 declare global { interface Window { __ULTRAVOX_MIRROR_SEED__?: Seed; __ULTRAVOX_MIRROR_SNAPSHOT__?: () => Seed; __ULTRAVOX_MIRROR_PRO__?: (state: MirrorProFixture | null) => void; } }
 
@@ -16,9 +16,8 @@ const PRO_FIXTURES: Record<MirrorProFixture, unknown> = {
 let proFixture: unknown = null;
 export const nativeMirrorRequested = () => import.meta.env.VITE_MIRROR_DEBUG === '1' && new URLSearchParams(location.search).get('native-mirror') === '1';
 
-// Tauri v2 defines __TAURI_INTERNALS__.invoke non-writable and
-// non-configurable, so IPC interception happens at the app's own ipc.ts
-// choke point via wrapIpcForMirror, not by patching native internals.
+// IPC interception happens at the app's own ipc.ts choke point via
+// wrapIpcForMirror, not by patching window.bezel.
 const SIMULATED_LICENSE = { active: true, configured: true, plan: 'SIMULATION', label: 'SIMULATION', licenseState: 'active', offline: true };
 // Mirror sessions must never touch real TCC permission state; the app UI is
 // exercised with granted permissions instead.

@@ -1,0 +1,7 @@
+[package]
+name = "rusqlite_tests"
+version = "1.0.0"
+description = "Tests of the rusqlite package, from outside as UltraTerm uses it."
+
+[dependencies]
+rusqlite = { path = ".." }

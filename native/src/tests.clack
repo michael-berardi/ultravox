@@ -1,0 +1,75 @@
+use super::*;
+
+const FIXTURES: &str = "../test/fixtures";
+
+fn fixture(name: &str) -> String {
+    format!("{}/{}", FIXTURES, name)
+}
+
+#[test]
+fn decodes_and_names_errors() {
+    let dest = format!("/tmp/uvnative-{}.wav", std::time::monotonic_ns());
+    let ms = decode_to_wav(fixture("speech.opus").as_str(), dest.as_str()).unwrap();
+    assert_eq!(ms, 3000);
+    match decode_to_wav(fixture("speech.opus").as_str(), dest.as_str()) {
+        Ok(_) => assert!(false),
+        Err(e) => assert!(e.code != 0 && e.message.len() > 0),
+    }
+    let _ = std::fs::remove_file(dest.as_str());
+}
+
+#[test]
+fn a_ready_wav_is_used_as_is() {
+    let source = fixture("speech.wav");
+    let ready = prepare_audio(source.as_str()).unwrap();
+    assert_eq!(ready, source);
+    release_audio(ready.as_str(), source.as_str());
+    let opus = fixture("speech.opus");
+    let made = prepare_audio(opus.as_str()).unwrap();
+    assert!(made != opus);
+    release_audio(made.as_str(), opus.as_str());
+}
+
+#[test]
+fn recorder_without_a_recording() {
+    let r = recorder();
+    assert!(!r.is_recording());
+    assert!(r.level() == 0.0);
+    match r.stop() {
+        Ok(_) => assert!(false),
+        Err(e) => {
+            assert_eq!(e.code, NOT_RECORDING);
+            assert_eq!(e.message, "not recording".to_string());
+        },
+    }
+    r.close();
+}
+
+#[test]
+fn a_missing_model_is_an_error() {
+    assert!(!speech_installed("/nonexistent"));
+    speech_library_dir("../third_party/phonon2");
+    match transcribe("/nonexistent", fixture("speech.wav").as_str(), "") {
+        Ok(_) => assert!(false),
+        Err(e) => assert_eq!(e.code, 21),
+    }
+    speech_unload();
+}
+
+#[test]
+fn devices_from_threads_without_recording() {
+    let first = devices().unwrap();
+    let mut handles = Vec::new();
+    let mut i = 0;
+    while i < 4 {
+        handles.push(std::thread::spawn(|| {
+            let list = devices().unwrap();
+            list.len()
+        }));
+        i += 1;
+    }
+    for h in handles {
+        let count = h.join().unwrap();
+        assert_eq!(count, first.len());
+    }
+}

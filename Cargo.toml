@@ -1,9 +1,0 @@
-[workspace]
-members = ["apps/desktop/src-tauri", "crates/ultravox-core", "crates/ultravox-macos-bridge"]
-resolver = "2"
-
-[profile.release]
-codegen-units = 1
-lto = "fat"
-opt-level = "z"
-strip = "symbols"

@@ -1,0 +1,1047 @@
+// Time since 1970 in milliseconds and seconds is also in the standard library (std::time), as are sleep and a monotonic clock.
+extern "C" {
+    #[axiom]
+    fn clk_dt_now_ns() -> i64;
+    #[axiom]
+    fn clk_dt_offset(secs: i64) -> i64;
+    #[axiom]
+    fn clk_dt_zone(secs: i64) -> String;
+}
+
+/// An instant and the offset from UTC it is shown in. Compare instants with `compare`. `is_local` is true when the offset
+/// came from the local zone; `add_ms` then finds it again for the new instant.
+#[derive(Clone, Copy)]
+pub struct Time {
+    pub secs: i64,
+    pub nanos: i64,
+    pub offset: i64,
+    pub is_utc: bool,
+    pub is_local: bool,
+}
+
+/// A date and a time of day as a calendar shows them, with no zone.
+#[derive(Clone, Copy)]
+pub struct Civil {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+    pub hour: i64,
+    pub minute: i64,
+    pub second: i64,
+    pub nanos: i64,
+}
+
+/// What a local calendar time stands for: one instant, two (clocks went back) or none (clocks went forward).
+pub enum Local {
+    Single(Time),
+    Ambiguous(Time, Time),
+    Missing,
+}
+
+/// What `parse` read. `has_offset` is false when the text had no zone.
+pub struct Parsed {
+    pub civil: Civil,
+    pub offset: i64,
+    pub has_offset: bool,
+    pub has_hour: bool,
+    pub has_minute: bool,
+    pub has_second: bool,
+}
+
+fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b;
+    if a % b != 0 && (a % b < 0) != (b < 0) {
+        q - 1
+    } else {
+        q
+    }
+}
+
+fn floor_mod(a: i64, b: i64) -> i64 {
+    let r = a % b;
+    if r != 0 && (r < 0) != (b < 0) {
+        r + b
+    } else {
+        r
+    }
+}
+
+pub fn is_leap(year: i64) -> bool {
+    floor_mod(year, 4) == 0 && (floor_mod(year, 100) != 0 || floor_mod(year, 400) == 0)
+}
+
+pub fn days_in_month(year: i64, month: i64) -> i64 {
+    if month == 2 {
+        if is_leap(year) {
+            29
+        } else {
+            28
+        }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+/// Days from 1970-01-01 to that date.
+pub fn days_from_date(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 {
+        year - 1
+    } else {
+        year
+    };
+    let era = floor_div(y, 400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// (year, month, day) of a day number.
+pub fn date_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468;
+    let era = floor_div(z, 146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 {
+        mp + 3
+    } else {
+        mp - 9
+    };
+    let year = if m <= 2 {
+        y + 1
+    } else {
+        y
+    };
+    (year, m, d)
+}
+
+/// 1 is Monday, 7 is Sunday.
+pub fn weekday_of_days(days: i64) -> i64 {
+    floor_mod(days + 3, 7) + 1
+}
+
+pub fn civil(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> Option<Civil> {
+    if year < -9999 || year > 9999 || month < 1 || month > 12 || day < 1 || day > days_in_month(year, month) {
+        return None;
+    }
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 {
+        return None;
+    }
+    Some(Civil {
+        year: year, month: month, day: day, hour: hour, minute: minute, second: second, nanos: 0
+    })
+}
+
+fn civil_seconds(c: &Civil) -> i64 {
+    days_from_date(c.year, c.month, c.day) * 86400 + c.hour * 3600 + c.minute * 60 + c.second
+}
+
+/// The calendar fields of a time, in the offset it carries.
+pub fn fields(t: &Time) -> Civil {
+    let s = t.secs + t.offset;
+    let days = floor_div(s, 86400);
+    let rest = s - days * 86400;
+    let d = date_from_days(days);
+    Civil {
+        year: d.0, month: d.1, day: d.2, hour: rest / 3600, minute: (rest / 60) % 60, second: rest % 60, nanos: t.nanos
+    }
+}
+
+pub fn weekday(t: &Time) -> i64 {
+    weekday_of_days(floor_div(t.secs + t.offset, 86400))
+}
+
+pub fn from_unix(secs: i64) -> Time {
+    Time {
+        secs: secs, nanos: 0, offset: 0, is_utc: true, is_local: false
+    }
+}
+
+pub fn from_unix_ms(ms: i64) -> Time {
+    Time {
+        secs: floor_div(ms, 1000), nanos: floor_mod(ms, 1000) * 1000000, offset: 0, is_utc: true, is_local: false
+    }
+}
+
+pub fn unix_ms(t: &Time) -> i64 {
+    t.secs * 1000 + t.nanos / 1000000
+}
+
+pub fn now_utc() -> Time {
+    let ns = unsafe {
+        clk_dt_now_ns()
+    };
+    Time {
+        secs: floor_div(ns, 1000000000), nanos: floor_mod(ns, 1000000000), offset: 0, is_utc: true, is_local: false
+    }
+}
+
+pub fn to_utc(t: &Time) -> Time {
+    Time {
+        secs: t.secs, nanos: t.nanos, offset: 0, is_utc: true, is_local: false
+    }
+}
+
+/// The same instant in the local zone (the TZ variable or the system's).
+pub fn to_local(t: &Time) -> Time {
+    Time {
+        secs: t.secs, nanos: t.nanos, offset: unsafe {
+            clk_dt_offset(t.secs)
+        }, is_utc: false, is_local: true
+    }
+}
+
+/// The same instant shown with a fixed offset in seconds east of UTC.
+pub fn to_offset(t: &Time, offset: i64) -> Time {
+    Time {
+        secs: t.secs, nanos: t.nanos, offset: offset, is_utc: false, is_local: false
+    }
+}
+
+pub fn now_local() -> Time {
+    let t = now_utc();
+    to_local(&t)
+}
+
+/// The short name of the local zone at that instant, such as CET.
+pub fn zone_name(t: &Time) -> String {
+    unsafe {
+        clk_dt_zone(t.secs)
+    }
+}
+
+pub fn at_offset(c: &Civil, offset: i64) -> Time {
+    Time {
+        secs: civil_seconds(c) - offset, nanos: c.nanos, offset: offset, is_utc: false, is_local: false
+    }
+}
+
+pub fn at_utc(c: &Civil) -> Time {
+    Time {
+        secs: civil_seconds(c), nanos: c.nanos, offset: 0, is_utc: true, is_local: false
+    }
+}
+
+/// The instant or instants that show as `c` on a local clock.
+pub fn resolve_local(c: &Civil) -> Local {
+    let wall = civil_seconds(c);
+    let before = unsafe {
+        clk_dt_offset(wall - 86400)
+    };
+    let after = unsafe {
+        clk_dt_offset(wall + 86400)
+    };
+    let first_ok = unsafe {
+        clk_dt_offset(wall - before)
+    } == before;
+    let second_ok = after != before && unsafe {
+        clk_dt_offset(wall - after)
+    } == after;
+    let first = Time {
+        secs: wall - before, nanos: c.nanos, offset: before, is_utc: false, is_local: true
+    };
+    let second = Time {
+        secs: wall - after, nanos: c.nanos, offset: after, is_utc: false, is_local: true
+    };
+    if first_ok && second_ok {
+        if first.secs < second.secs {
+            Local::Ambiguous(first, second)
+        } else {
+            Local::Ambiguous(second, first)
+        }
+    } else if first_ok {
+        Local::Single(first)
+    } else if second_ok {
+        Local::Single(second)
+    } else {
+        Local::Missing
+    }
+}
+
+/// The instant only when there is exactly one.
+pub fn local_single(c: &Civil) -> Option<Time> {
+    match resolve_local(c) {
+        Local::Single(t) => Some(t),
+        _ => None,
+    }
+}
+
+/// The first instant; none when the clock skipped that time.
+pub fn local_earliest(c: &Civil) -> Option<Time> {
+    match resolve_local(c) {
+        Local::Single(t) => Some(t),
+        Local::Ambiguous(a, _) => Some(a),
+        Local::Missing => None,
+    }
+}
+
+// Durations are whole milliseconds.
+pub fn seconds(n: i64) -> i64 {
+    n * 1000
+}
+
+pub fn minutes(n: i64) -> i64 {
+    n * 60000
+}
+
+pub fn hours(n: i64) -> i64 {
+    n * 3600000
+}
+
+pub fn days(n: i64) -> i64 {
+    n * 86400000
+}
+
+/// Moves an instant. A local time gets the offset that holds at the new instant; a fixed offset stays.
+pub fn add_ms(t: &Time, ms: i64) -> Time {
+    let nanos = t.nanos + floor_mod(ms, 1000) * 1000000;
+    let secs = t.secs + floor_div(ms, 1000) + nanos / 1000000000;
+    let mut out = Time {
+        secs: secs, nanos: nanos % 1000000000, offset: t.offset, is_utc: t.is_utc, is_local: t.is_local
+    };
+    if t.is_local {
+        out.offset = unsafe {
+            clk_dt_offset(secs)
+        };
+    }
+    out
+}
+
+/// `a` minus `b` in milliseconds.
+pub fn since_ms(a: &Time, b: &Time) -> i64 {
+    (a.secs - b.secs) * 1000 + floor_div(a.nanos - b.nanos, 1000000)
+}
+
+pub fn compare(a: &Time, b: &Time) -> i64 {
+    if a.secs < b.secs || (a.secs == b.secs && a.nanos < b.nanos) {
+        -1
+    } else if a.secs == b.secs && a.nanos == b.nanos {
+        0
+    } else {
+        1
+    }
+}
+
+/// The calendar date `n` days later (or earlier), with the same time of day.
+pub fn add_days(c: &Civil, n: i64) -> Civil {
+    let d = date_from_days(days_from_date(c.year, c.month, c.day) + n);
+    Civil {
+        year: d.0, month: d.1, day: d.2, hour: c.hour, minute: c.minute, second: c.second, nanos: c.nanos
+    }
+}
+
+/// Calendar days from the date of `b` to the date of `a`.
+pub fn days_between(a: &Civil, b: &Civil) -> i64 {
+    days_from_date(a.year, a.month, a.day) - days_from_date(b.year, b.month, b.day)
+}
+
+fn pad(n: i64, width: i64, fill: char) -> String {
+    let mut digits = format!("{}", n);
+    let mut out = String::new();
+    let mut have = digits.len() as i64;
+    while have < width {
+        out.push(fill);
+        have += 1;
+    }
+    out.push_str(&digits);
+    out
+}
+
+fn offset_text(offset: i64, colon: bool) -> String {
+    let sign = if offset < 0 {
+        "-"
+    } else {
+        "+"
+    };
+    let m = ((if offset < 0 {
+        -offset
+    } else {
+        offset
+    }) + 30) / 60;
+    let sep = if colon {
+        ":"
+    } else {
+        ""
+    };
+    format!("{}{}{}{}", sign, pad(m / 60, 2, '0'), sep, pad(m % 60, 2, '0'))
+}
+
+fn weekday_name(n: i64) -> String {
+    let all = "Monday Tuesday Wednesday Thursday Friday Saturday Sunday";
+    let mut i: i64 = 0;
+    for w in all.split(" ") {
+        i += 1;
+        if i == n {
+            return w.to_string();
+        }
+    }
+    String::new()
+}
+
+fn month_name(n: i64) -> String {
+    let all = "January February March April May June July August September October November December";
+    let mut i: i64 = 0;
+    for w in all.split(" ") {
+        i += 1;
+        if i == n {
+            return w.to_string();
+        }
+    }
+    String::new()
+}
+
+fn year_text(y: i64) -> String {
+    if y >= 0 && y <= 9999 {
+        pad(y, 4, '0')
+    } else if y < 0 && y >= -9999 {
+        format!("-{}", pad(-y, 4, '0'))
+    } else {
+        format!("{}", y)
+    }
+}
+
+fn code(s: &str, i: usize) -> i64 {
+    if i < s.len() {
+        s.as_bytes()[i] as i64
+    } else {
+        0
+    }
+}
+
+/// Text from a time. Knows %Y %y %m %d %e %H %M %S %j %a %A %b %B %F %T %R %s %z %:z %Z %.3f %3f %%.
+/// %Z is UTC for UTC and the offset as +02:00 otherwise; `zone_name` gives names such as CET.
+pub fn format_time(t: &Time, pattern: &str) -> Result<String, String> {
+    let c = fields(t);
+    let mut out: Vec<String> = Vec::new();
+    let n = pattern.len();
+    let mut i: usize = 0;
+    let mut plain: usize = 0;
+    while i < n {
+        if code(pattern, i) != 37 {
+            i += 1;
+            continue;
+        }
+        out.push(pattern[plain..i].to_string());
+        let k = code(pattern, i + 1);
+        let mut used: usize = 2;
+        let wd = weekday(t);
+        let piece = if k == 89 {
+            year_text(c.year)
+        } else if k == 121 {
+            pad(floor_mod(c.year, 100), 2, '0')
+        } else if k == 109 {
+            pad(c.month, 2, '0')
+        } else if k == 100 {
+            pad(c.day, 2, '0')
+        } else if k == 101 {
+            pad(c.day, 2, ' ')
+        } else if k == 72 {
+            pad(c.hour, 2, '0')
+        } else if k == 77 {
+            pad(c.minute, 2, '0')
+        } else if k == 83 {
+            pad(c.second, 2, '0')
+        } else if k == 106 {
+            pad(days_from_date(c.year, c.month, c.day) - days_from_date(c.year, 1, 1) + 1, 3, '0')
+        } else if k == 97 {
+            let w = weekday_name(wd);
+            w[..3].to_string()
+        } else if k == 65 {
+            weekday_name(wd)
+        } else if k == 98 {
+            let m = month_name(c.month);
+            m[..3].to_string()
+        } else if k == 66 {
+            month_name(c.month)
+        } else if k == 70 {
+            format!("{}-{}-{}", year_text(c.year), pad(c.month, 2, '0'), pad(c.day, 2, '0'))
+        } else if k == 84 {
+            format!("{}:{}:{}", pad(c.hour, 2, '0'), pad(c.minute, 2, '0'), pad(c.second, 2, '0'))
+        } else if k == 82 {
+            format!("{}:{}", pad(c.hour, 2, '0'), pad(c.minute, 2, '0'))
+        } else if k == 115 {
+            format!("{}", t.secs)
+        } else if k == 122 {
+            offset_text(t.offset, false)
+        } else if k == 58 && code(pattern, i + 2) == 122 {
+            used = 3;
+            offset_text(t.offset, true)
+        } else if k == 90 {
+            if t.is_utc {
+                "UTC".to_string()
+            } else {
+                offset_text(t.offset, true)
+            }
+        } else if k == 46 && code(pattern, i + 2) == 51 && code(pattern, i + 3) == 102 {
+            used = 4;
+            format!(".{}", pad(c.nanos / 1000000, 3, '0'))
+        } else if k == 51 && code(pattern, i + 2) == 102 {
+            used = 3;
+            pad(c.nanos / 1000000, 3, '0')
+        } else if k == 37 {
+            "%".to_string()
+        } else {
+            return Err(format!("format has an unknown code at {}", i));
+        };
+        out.push(piece);
+        i += used;
+        plain = i;
+    }
+    out.push(pattern[plain..n].to_string());
+    let mut all = String::new();
+    for part in &out {
+        all.push_str(part);
+    }
+    Ok(all)
+}
+
+fn date_time_text(c: &Civil) -> String {
+    format!("{}-{}-{}T{}:{}:{}", year_text(c.year), pad(c.month, 2, '0'), pad(c.day, 2, '0'), pad(c.hour, 2, '0'), pad(c.minute, 2, '0'), pad(c.second, 2, '0'))
+}
+
+/// RFC 3339 with the fraction only when there is one (3, 6 or 9 digits) and a numeric offset (+00:00 for UTC).
+pub fn to_rfc3339(t: &Time) -> String {
+    let c = fields(t);
+    let fraction = if c.nanos == 0 {
+        String::new()
+    } else if c.nanos % 1000000 == 0 {
+        format!(".{}", pad(c.nanos / 1000000, 3, '0'))
+    } else if c.nanos % 1000 == 0 {
+        format!(".{}", pad(c.nanos / 1000, 6, '0'))
+    } else {
+        format!(".{}", pad(c.nanos, 9, '0'))
+    };
+    format!("{}{}{}", date_time_text(&c), fraction, offset_text(t.offset, true))
+}
+
+/// The form serialised UTC times take: as `to_rfc3339` in UTC, ending in Z.
+pub fn to_rfc3339_z(t: &Time) -> String {
+    let u = to_utc(t);
+    let full = to_rfc3339(&u);
+    format!("{}Z", &full[..full.len() - 6])
+}
+
+fn zone_text(offset: i64, use_z: bool) -> String {
+    if use_z && offset == 0 {
+        "Z".to_string()
+    } else {
+        offset_text(offset, true)
+    }
+}
+
+/// Whole seconds; `use_z` writes Z for a zero offset.
+pub fn to_rfc3339_secs(t: &Time, use_z: bool) -> String {
+    let c = fields(t);
+    format!("{}{}", date_time_text(&c), zone_text(t.offset, use_z))
+}
+
+/// Milliseconds; `use_z` writes Z for a zero offset.
+pub fn to_rfc3339_millis(t: &Time, use_z: bool) -> String {
+    let c = fields(t);
+    format!("{}.{}{}", date_time_text(&c), pad(c.nanos / 1000000, 3, '0'), zone_text(t.offset, use_z))
+}
+
+fn digit(s: &str, i: usize) -> i64 {
+    let c = code(s, i);
+    if c >= 48 && c <= 57 {
+        c - 48
+    } else {
+        -1
+    }
+}
+
+/// Reads 1 to `most` digits at `at`; (value, end), or an end equal to `at` when there is none.
+fn number(s: &str, at: usize, most: usize) -> (i64, usize) {
+    let mut v: i64 = 0;
+    let mut i = at;
+    while i < at + most && digit(s, i) >= 0 {
+        v = v * 10 + digit(s, i);
+        i += 1;
+    }
+    (v, i)
+}
+
+fn is_space(c: i64) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13
+}
+
+/// Z (when `allow_z`), +HH:MM or +HHMM at `at`; (ok, seconds, end).
+fn read_offset(s: &str, at: usize, allow_z: bool) -> (bool, i64, usize) {
+    let c = code(s, at);
+    if allow_z && (c == 90 || c == 122) {
+        return (true, 0, at + 1);
+    }
+    if c != 43 && c != 45 {
+        return (false, 0, at);
+    }
+    let h = number(s, at + 1, 2);
+    if h.1 != at + 3 {
+        return (false, 0, at);
+    }
+    let from = if code(s, h.1) == 58 {
+        h.1 + 1
+    } else {
+        h.1
+    };
+    let m = number(s, from, 2);
+    if m.1 != from + 2 || m.0 > 59 || h.0 > 23 {
+        return (false, 0, at);
+    }
+    let v = h.0 * 3600 + m.0 * 60;
+    (true, if c == 45 {
+        -v
+    } else {
+        v
+    }, m.1)
+}
+
+/// The English name at `at`, short or long, any case; (number or 0, end).
+fn read_name(s: &str, at: usize, months: bool) -> (i64, usize) {
+    let lower = s.to_ascii_lowercase();
+    let lb = lower.as_bytes();
+    let last: i64 = if months {
+        12
+    } else {
+        7
+    };
+    let mut n: i64 = 1;
+    while n <= last {
+        let name = if months {
+            month_name(n)
+        } else {
+            weekday_name(n)
+        };
+        let full = name.to_lowercase();
+        let fb = full.as_bytes();
+        if at + fb.len() <= lb.len() && lb[at..at + fb.len()] == fb[..] {
+            return (n, at + fb.len());
+        }
+        if at + 3 <= lb.len() && lb[at..at + 3] == fb[..3] {
+            return (n, at + 3);
+        }
+        n += 1;
+    }
+    (0, at)
+}
+
+/// Reads text by a pattern. Knows %Y %m %d %e %H %M %S %a %A %b %B %F %T %R %z %:z %.3f %%.
+/// A space in the pattern takes any amount of white space. Missing fields are 0 except the date, which must be there.
+pub fn parse(text: &str, pattern: &str) -> Result<Parsed, String> {
+    let whole = spelled_out(pattern);
+    read_by(text, whole.as_str())
+}
+
+// %F and %T in their parts; %% stays, so the F of %%F is a letter.
+fn spelled_out(pattern: &str) -> String {
+    let mut out = String::new();
+    let mut plain: usize = 0;
+    let mut i: usize = 0;
+    while i < pattern.len() {
+        if code(pattern, i) != 37 {
+            i += 1;
+            continue;
+        }
+        let k = code(pattern, i + 1);
+        if k == 70 || k == 84 || k == 82 {
+            out.push_str(&pattern[plain..i]);
+            out.push_str(if k == 70 {
+                "%Y-%m-%d"
+            } else if k == 84 {
+                "%H:%M:%S"
+            } else {
+                "%H:%M"
+            });
+            plain = i + 2;
+        }
+        i += 2;
+    }
+    if plain < pattern.len() {
+        out.push_str(&pattern[plain..pattern.len()]);
+    }
+    out
+}
+
+fn read_by(text: &str, pattern: &str) -> Result<Parsed, String> {
+    let mut year: i64 = -100000;
+    let mut month: i64 = 0;
+    let mut day: i64 = 0;
+    let mut hour: i64 = 0;
+    let mut minute: i64 = 0;
+    let mut second: i64 = 0;
+    let mut nanos: i64 = 0;
+    let mut wd: i64 = 0;
+    let mut offset: i64 = 0;
+    let mut has_offset = false;
+    let mut has_hour = false;
+    let mut has_minute = false;
+    let mut has_second = false;
+    let mut at: usize = 0;
+    let mut i: usize = 0;
+    let bad = format!("'{}' does not match '{}'", text, pattern);
+    while i < pattern.len() {
+        let c = code(pattern, i);
+        if is_space(c) {
+            while is_space(code(text, at)) {
+                at += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if c != 37 {
+            if code(text, at) != c {
+                return Err(bad);
+            }
+            at += 1;
+            i += 1;
+            continue;
+        }
+        let k = code(pattern, i + 1);
+        i += 2;
+        if k == 89 || k == 109 || k == 100 || k == 101 || k == 72 || k == 77 || k == 83 {
+            while is_space(code(text, at)) {
+                at += 1;
+            }
+            let neg = k == 89 && code(text, at) == 45;
+            if k == 89 && (code(text, at) == 45 || code(text, at) == 43) {
+                at += 1;
+            }
+            let v = number(text, at, if k == 89 {
+                4
+            } else {
+                2
+            });
+            if v.1 == at {
+                return Err(bad);
+            }
+            at = v.1;
+            if k == 89 {
+                year = if neg { -v.0 } else { v.0 };
+            } else if k == 109 {
+                month = v.0;
+            } else if k == 100 || k == 101 {
+                day = v.0;
+            } else if k == 72 {
+                hour = v.0;
+                has_hour = true;
+            } else if k == 77 {
+                minute = v.0;
+                has_minute = true;
+            } else {
+                second = v.0;
+                has_second = true;
+            }
+        } else if k == 97 || k == 65 || k == 98 || k == 66 {
+            let months = k == 98 || k == 66;
+            let v = read_name(text, at, months);
+            if v.0 == 0 {
+                return Err(bad);
+            }
+            at = v.1;
+            if months {
+                month = v.0;
+            } else {
+                wd = v.0;
+            }
+        } else if k == 122 || (k == 58 && code(pattern, i) == 122) {
+            if k == 58 {
+                i += 1;
+            }
+            let v = read_offset(text, at, false);
+            if !v.0 {
+                return Err(bad);
+            }
+            has_offset = true;
+            offset = v.1;
+            at = v.2;
+        } else if k == 46 && code(pattern, i) == 51 && code(pattern, i + 1) == 102 {
+            i += 2;
+            if code(text, at) != 46 {
+                return Err(bad);
+            }
+            let v = number(text, at + 1, 3);
+            if v.1 != at + 4 {
+                return Err(bad);
+            }
+            nanos = v.0 * 1000000;
+            at = v.1;
+        } else if k == 37 {
+            if code(text, at) != 37 {
+                return Err(bad);
+            }
+            at += 1;
+        } else {
+            return Err("pattern has an unknown code".to_string());
+        }
+    }
+    if at != text.len() {
+        return Err(bad);
+    }
+    let made = civil(year, month, day, hour, minute, second);
+    let mut found = match made {
+        Some(v) => v,
+        None => return Err(format!("'{}' is not a date and time", text)),
+    };
+    if wd != 0 && wd != weekday_of_days(days_from_date(year, month, day)) {
+        return Err(format!("'{}' names the wrong weekday", text));
+    }
+    found.nanos = nanos;
+    Ok(Parsed {
+        civil: found, offset: offset, has_offset: has_offset, has_hour: has_hour, has_minute: has_minute, has_second: has_second
+    })
+}
+
+/// A pattern with a zone (%z) to an instant.
+pub fn parse_with_offset(text: &str, pattern: &str) -> Result<Time, String> {
+    let p = parse(text, pattern)?;
+    if !p.has_offset {
+        return Err(format!("'{}' has no time zone", text));
+    }
+    Ok(at_offset(&p.civil, p.offset))
+}
+
+/// Reads an RFC 3339 time. A leap second (:60) reads as :59.
+pub fn parse_rfc3339(text: &str) -> Result<Time, String> {
+    let bad = format!("'{}' is not an RFC 3339 time", text);
+    let y = number(text, 0, 4);
+    let mo = number(text, 5, 2);
+    let d = number(text, 8, 2);
+    let h = number(text, 11, 2);
+    let mi = number(text, 14, 2);
+    let s = number(text, 17, 2);
+    let sep = code(text, 10);
+    if y.1 != 4 || code(text, 4) != 45 || mo.1 != 7 || code(text, 7) != 45 || d.1 != 10 || (sep != 84 && sep != 116 && sep != 32) {
+        return Err(bad);
+    }
+    if h.1 != 13 || code(text, 13) != 58 || mi.1 != 16 || code(text, 16) != 58 || s.1 != 19 {
+        return Err(bad);
+    }
+    let mut at: usize = 19;
+    let mut nanos: i64 = 0;
+    if code(text, at) == 46 {
+        at += 1;
+        let from = at;
+        let mut unit: i64 = 100000000;
+        while digit(text, at) >= 0 {
+            nanos += digit(text, at) * unit;
+            unit /= 10;
+            at += 1;
+        }
+        if at == from {
+            return Err(bad);
+        }
+    }
+    let z = read_offset(text, at, true);
+    if !z.0 || z.2 != text.len() || (code(text, at) != 90 && code(text, at) != 122 && code(text, at + 3) != 58) {
+        return Err(bad);
+    }
+    let second = if s.0 == 60 {
+        59
+    } else {
+        s.0
+    };
+    let made = civil(y.0, mo.0, d.0, h.0, mi.0, second);
+    let mut c = match made {
+        Some(v) => v,
+        None => return Err(bad),
+    };
+    c.nanos = nanos;
+    Ok(at_offset(&c, z.1))
+}
+
+fn text_of(r: Result<String, String>) -> String {
+    r.unwrap()
+}
+
+#[test]
+fn calendar() {
+    assert_eq!(days_from_date(1970, 1, 1), 0);
+    assert_eq!(days_from_date(2000, 3, 1), 11017);
+    let mut d: i64 = -800000;
+    while d < 800000 {
+        let x = date_from_days(d);
+        assert_eq!(days_from_date(x.0, x.1, x.2), d);
+        d += 997;
+    }
+    assert_eq!(weekday_of_days(0), 4);
+    assert!(civil(2026, 2, 29, 0, 0, 0).is_none());
+    assert!(civil(2028, 2, 29, 0, 0, 0).is_some());
+    let c = civil(2026, 3, 1, 5, 6, 7).unwrap();
+    assert_eq!(add_days(&c, -1).day, 28);
+    let e = add_days(&c, -6);
+    assert_eq!(days_between(&c, &e), 6);
+}
+
+#[test]
+fn rfc3339_round_trips() {
+    let t = parse_rfc3339("2026-12-23T23:45:06Z").unwrap();
+    assert_eq!(t.secs, 1798069506);
+    assert_eq!(to_rfc3339(&to_utc(&t)), "2026-12-23T23:45:06+00:00");
+    assert_eq!(to_rfc3339_secs(&t, true), "2026-12-23T23:45:06Z");
+    let u = parse_rfc3339("2026-12-23T20:45:06.5-03:00").unwrap();
+    assert_eq!(since_ms(&u, &t), 500);
+    assert_eq!(to_rfc3339(&u), "2026-12-23T20:45:06.500-03:00");
+    assert_eq!(to_rfc3339_millis(&to_utc(&u), true), "2026-12-23T23:45:06.500Z");
+    assert!(parse_rfc3339("2026-12-23").is_err());
+    assert!(parse_rfc3339("2026-13-23T00:00:00Z").is_err());
+    assert!(parse_rfc3339("2026-12-23T00:00:00+0300").is_err());
+    assert!(parse_rfc3339("2026-12-23T00:00:00Zx").is_err());
+    let old = from_unix_ms(-1);
+    assert_eq!(to_rfc3339(&old), "1969-12-31T23:59:59.999+00:00");
+    assert_eq!(unix_ms(&old), -1);
+    assert_eq!(to_rfc3339_z(&u), "2026-12-23T23:45:06.500Z");
+}
+
+#[test]
+fn formats_used_by_the_apps() {
+    let t = parse_rfc3339("2026-01-05T07:08:09.042+00:00").unwrap();
+    let u = to_utc(&t);
+    assert_eq!(text_of(format_time(&u, "%Y-%m-%d %H:%M UTC")), "2026-01-05 07:08 UTC");
+    assert_eq!(text_of(format_time(&u, "%a %b %e %H:%M:%S %Y")), "Mon Jan  5 07:08:09 2026");
+    assert_eq!(text_of(format_time(&u, "%Y-%m-%dT%H:%M:%S%.3f%:z")), "2026-01-05T07:08:09.042+00:00");
+    assert_eq!(text_of(format_time(&u, "%z %Z %s %j %%")), "+0000 UTC 1767596889 005 %");
+    assert_eq!(text_of(format_time(&to_offset(&u, -34200), "%H:%M %:z %Z")), "21:38 -09:30 -09:30");
+    assert!(format_time(&u, "%Q").is_err());
+    let p = parse("Mon Jan  5 07:08:09 2026", "%a %b %e %H:%M:%S %Y").unwrap();
+    assert_eq!(at_utc(&p.civil).secs, u.secs);
+    assert!(parse("Tue Jan 5 07:08:09 2026", "%a %b %d %H:%M:%S %Y").is_err());
+    assert_eq!(parse_with_offset("2026-01-05T04:08:09-0300", "%Y-%m-%dT%H:%M:%S%z").unwrap().secs, u.secs);
+    assert_eq!(parse("2026-01-05", "%Y-%m-%d").unwrap().civil.day, 5);
+    assert_eq!(parse("2026-01-05 07:08:09", "%F %T").unwrap().civil.second, 9);
+    assert!(parse("2026-01-05x", "%Y-%m-%d").is_err());
+}
+
+#[test]
+fn daylight_saving() {
+    std::env::set_var("TZ", "Europe/Berlin");
+    let gap = civil(2026, 3, 29, 2, 30, 0).unwrap();
+    assert!(local_earliest(&gap).is_none());
+    let twice = civil(2026, 10, 25, 2, 30, 0).unwrap();
+    assert!(local_single(&twice).is_none());
+    match resolve_local(&twice) {
+        Local::Ambiguous(a, b) => {
+            assert_eq!(a.offset, 7200);
+            assert_eq!(b.offset, 3600);
+            assert_eq!(since_ms(&b, &a), hours(1));
+        }
+        _ => {
+            assert!(false);
+        }
+    }
+    let noon = civil(2026, 7, 1, 12, 0, 0).unwrap();
+    let t = local_single(&noon).unwrap();
+    assert_eq!(to_rfc3339(&t), "2026-07-01T12:00:00+02:00");
+    assert_eq!(zone_name(&t), "CEST");
+    let before = local_single(&civil(2026, 3, 29, 1, 0, 0).unwrap()).unwrap();
+    assert_eq!(fields(&add_ms(&before, hours(1))).hour, 3);
+    let now = now_local();
+    assert!(since_ms(&now, &now_utc()) <= 0);
+}
+
+#[test]
+fn percent_signs_in_patterns() {
+    assert_eq!(parse("%F 2026-01-05", "%%F %F").unwrap().civil.day, 5);
+    assert_eq!(parse("%2026-01-05 07:08:09", "%%%F %T").unwrap().civil.second, 9);
+    assert!(parse("2026-01-05", "%F%").is_err());
+    let u = from_unix(0);
+    assert_eq!(text_of(format_time(&u, "%%F %F")), "%F 1970-01-01");
+    assert!(format_time(&u, "%").is_err());
+}
+
+#[test]
+fn text_that_is_not_ascii() {
+    assert!(parse("\u{e9}\u{e9}\u{e9}", "%a").is_err());
+    assert!(parse("\u{6f22}\u{5b57}", "%B").is_err());
+    assert!(parse_rfc3339("\u{6f22}\u{5b57}\u{6f22}\u{5b57}\u{6f22}\u{5b57}\u{6f22}\u{5b57}").is_err());
+    assert_eq!(parse("\u{130} 5 jan 2026", "\u{130} %d %b %Y").unwrap().civil.month, 1);
+    assert_eq!(text_of(format_time(&from_unix(0), "\u{e9}%Y\u{e9}")), "\u{e9}1970\u{e9}");
+}
+
+#[test]
+fn a_fixed_offset_stays_fixed() {
+    std::env::set_var("TZ", "Europe/Berlin");
+    // In winter Berlin has the same offset, which does not make this a time in Berlin.
+    let t = parse_rfc3339("2026-03-28T12:00:00+01:00").unwrap();
+    assert_eq!(to_rfc3339(&add_ms(&t, days(2))), "2026-03-30T12:00:00+01:00");
+    assert_eq!(to_rfc3339(&add_ms(&to_offset(&t, 3600), days(2))), "2026-03-30T12:00:00+01:00");
+    assert_eq!(to_rfc3339(&add_ms(&to_local(&t), days(2))), "2026-03-30T13:00:00+02:00");
+    assert_eq!(to_rfc3339(&add_ms(&add_ms(&to_local(&t), days(2)), days(-2))), "2026-03-28T12:00:00+01:00");
+}
+
+fn offsets_of(zone: &str, c: Option<Civil>) -> String {
+    std::env::set_var("TZ", zone);
+    match resolve_local(&c.unwrap()) {
+        Local::Single(t) => format!("{}", t.offset),
+        Local::Ambiguous(a, b) => format!("{} {}", a.offset, b.offset),
+        Local::Missing => "none".to_string(),
+    }
+}
+
+// Expected values from Python's zoneinfo.
+#[test]
+fn edges_of_other_zones() {
+    assert_eq!(offsets_of("Europe/Berlin", civil(2026, 3, 29, 1, 59, 59)), "3600");
+    assert_eq!(offsets_of("Europe/Berlin", civil(2026, 3, 29, 2, 0, 0)), "none");
+    assert_eq!(offsets_of("Europe/Berlin", civil(2026, 3, 29, 3, 0, 0)), "7200");
+    assert_eq!(offsets_of("Europe/Berlin", civil(2026, 10, 25, 1, 59, 59)), "7200");
+    assert_eq!(offsets_of("Europe/Berlin", civil(2026, 10, 25, 2, 0, 0)), "7200 3600");
+    assert_eq!(offsets_of("Europe/Berlin", civil(2026, 10, 25, 3, 0, 0)), "3600");
+    assert_eq!(offsets_of("America/New_York", civil(2026, 11, 1, 1, 30, 0)), "-14400 -18000");
+    assert_eq!(offsets_of("America/New_York", civil(2026, 3, 8, 2, 30, 0)), "none");
+    // Half an hour, in the southern hemisphere.
+    assert_eq!(offsets_of("Australia/Lord_Howe", civil(2026, 4, 5, 1, 45, 0)), "39600 37800");
+    assert_eq!(offsets_of("Australia/Lord_Howe", civil(2026, 10, 4, 2, 15, 0)), "none");
+    // Midnight is skipped, and a whole day.
+    assert_eq!(offsets_of("America/Santiago", civil(2026, 9, 6, 0, 0, 0)), "none");
+    assert_eq!(offsets_of("Pacific/Apia", civil(2011, 12, 30, 12, 0, 0)), "none");
+    assert_eq!(offsets_of("Pacific/Apia", civil(2011, 12, 31, 0, 0, 0)), "50400");
+    assert_eq!(offsets_of("Pacific/Apia", civil(2011, 12, 29, 23, 59, 59)), "-36000");
+}
+
+#[test]
+fn edge_cases_and_bounds() {
+    // Finding 1: non-ASCII locale weekday/month names must return Err, not panic on UTF-8 boundary.
+    assert!(parse("Mi\u{e9} Oct  7 21:30:12 2026", "%a %b %e %H:%M:%S %Y").is_err());
+    assert!(parse("Mer Ao\u{fb}  7 21:30:12 2026", "%a %b %e %H:%M:%S %Y").is_err());
+
+    // Finding 4: extreme i64 millis must not overflow floor_mod.
+    let lo = from_unix_ms(-9223372036854775807 - 1);
+    assert_eq!(lo.secs, -9223372036854776);
+    assert_eq!(lo.nanos, 192000000);
+    let hi = from_unix_ms(9223372036854775807);
+    assert_eq!(hi.secs, 9223372036854775);
+    assert_eq!(hi.nanos, 807000000);
+
+    // Finding 6: %R, parsed component flags, %z/%:z rejecting Z, negative years.
+    let pr = parse("2026-01-05 12:34", "%Y-%m-%d %R").unwrap();
+    assert_eq!((pr.civil.hour, pr.civil.minute, pr.civil.second), (12, 34, 0));
+    assert!(pr.has_hour && pr.has_minute && !pr.has_second);
+    let ph = parse("2026-01-05 12", "%Y-%m-%d %H").unwrap();
+    assert!(ph.has_hour && !ph.has_minute);
+    let pe = parse("2026-01-05 %H", "%Y-%m-%d %%H").unwrap();
+    assert!(!pe.has_hour && !pe.has_minute);
+    assert!(parse_with_offset("2026-10-08T12:00:00Z", "%Y-%m-%dT%H:%M:%S%:z").is_err());
+    assert!(parse_with_offset("2026-10-08T12:00:00Z x", "%Y-%m-%dT%H:%M:%S%z x").is_err());
+    assert_eq!(parse_with_offset("2026-10-08T12:00:00+03:00 x", "%Y-%m-%dT%H:%M:%S%z x").unwrap().secs, 1791450000);
+    let ny = parse("-0005-01-05", "%Y-%m-%d").unwrap();
+    assert_eq!((ny.civil.year, ny.civil.month, ny.civil.day), (-5, 1, 5));
+    assert_eq!(text_of(format_time(&at_utc(&ny.civil), "%Y-%m-%d")), "-0005-01-05");
+    let py = parse("+2026-01-05", "%Y-%m-%d").unwrap();
+    assert_eq!(py.civil.year, 2026);
+
+    // Finding 9: sub-minute offset rounding to nearest minute in RFC 3339 and %:z / %z.
+    let c = civil(2026, 7, 1, 12, 0, 0).unwrap();
+    let p30 = at_offset(&c, 3630);
+    assert_eq!(to_rfc3339(&p30), "2026-07-01T12:00:00+01:01");
+    assert_eq!(text_of(format_time(&p30, "%:z %z")), "+01:01 +0101");
+    let m30 = at_offset(&c, -3630);
+    assert_eq!(to_rfc3339(&m30), "2026-07-01T12:00:00-01:01");
+    let p29 = at_offset(&c, 3629);
+    assert_eq!(to_rfc3339(&p29), "2026-07-01T12:00:00+01:00");
+}

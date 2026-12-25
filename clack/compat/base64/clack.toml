@@ -1,0 +1,4 @@
+[package]
+name = "base64_compat"
+version = "0.22.1"
+description = "The part of the base64 crate that UltraTerm uses. A program writes `use base64_compat as base64;` once at its root: the standard library has a module called base64."

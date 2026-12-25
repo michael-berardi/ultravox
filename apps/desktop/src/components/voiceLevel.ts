@@ -1,6 +1,6 @@
 import { normalizeVoiceLevel, settleVoiceLevel } from "./voiceGlowLifecycle.ts";
 
-// The native meter (crates/ultravox-core audio.rs compute_audio_level) is the
+// The native meter (native/c, uv_native.h) is the
 // RMS of the latest capture buffer in dBFS, mapped linearly from
 // [-60 dB, -3 dB] to [0, 1] and hard-gated to 0 at or below -60 dB. It is a
 // snapshot, not an envelope, so decibels are recovered here and everything

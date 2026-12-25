@@ -42,11 +42,11 @@ export type UpdaterDeps = {
   log?: (message: string) => void;
 };
 
-/** Matches `UPDATE_BUSY_PREFIX` in src-tauri/src/update.rs. */
+/** Matches `UPDATE_BUSY_PREFIX` in clack/app/src/update.clack. */
 export const UPDATE_BUSY_PREFIX = "Update waits:";
 /**
  * How often the app asks the native side whether a check is due. The native
- * gate (update.rs `gated_check`) makes at most one network request per 24 h;
+ * gate (update.clack `gated_check`) makes at most one network request per 24 h;
  * every other tick is answered from its record without a request.
  */
 export const CHECK_EVERY_MS = 60 * 60 * 1000;

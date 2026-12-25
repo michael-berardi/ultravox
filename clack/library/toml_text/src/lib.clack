@@ -1,0 +1,954 @@
+// kind: 0 table, 1 array of tables, 2 value.
+// state of a table: 0 made on the way, 1 by a header, 2 by a dotted key, 3 inline.
+struct Node {
+    name: String,
+    kind: i64,
+    state: i64,
+    value: Json,
+    kids: Vec<usize>,
+}
+
+struct Parser {
+    text: String,
+    pos: usize,
+    nodes: Vec<Node>,
+    index: Map<String, usize>,
+}
+
+// push_str of an empty string crashes the runtime of the compiler, so nothing is pushed then.
+fn append(to: &mut String, part: &str) {
+    if part.len() > 0 {
+        to.push_str(part);
+    }
+}
+
+fn is_digit(c: u8) -> bool {
+    c >= 48 && c <= 57
+}
+
+fn is_bare(c: u8) -> bool {
+    is_digit(c) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45
+}
+
+fn digit_value(c: u8) -> i64 {
+    if is_digit(c) {
+        (c as i64) - 48
+    } else if c >= 97 && c <= 102 {
+        (c as i64) - 87
+    } else if c >= 65 && c <= 70 {
+        (c as i64) - 55
+    } else {
+        99
+    }
+}
+
+fn join(keys: &Vec<String>) -> String {
+    keys.join(".")
+}
+
+impl Parser {
+    fn at(&self, i: usize) -> u8 {
+        let b = self.text.as_bytes();
+        if i < b.len() {
+            b[i]
+        } else {
+            0
+        }
+    }
+
+    fn fail(&self, at: usize, msg: &str) -> String {
+        let b = self.text.as_bytes();
+        let mut line: usize = 1;
+        let mut i: usize = 0;
+        while i < at && i < b.len() {
+            if b[i] == 10 {
+                line += 1;
+            }
+            i += 1;
+        }
+        format!("line {}: {}", line, msg)
+    }
+
+    fn skip_ws(&mut self) {
+        while self.at(self.pos) == 32 || self.at(self.pos) == 9 {
+            self.pos += 1;
+        }
+    }
+
+    fn skip_comment(&mut self) {
+        if self.at(self.pos) == 35 {
+            while self.pos < self.text.len() && self.at(self.pos) != 10 {
+                self.pos += 1;
+            }
+        }
+    }
+
+    fn skip_trivia(&mut self) {
+        let mut go = true;
+        while go {
+            self.skip_ws();
+            self.skip_comment();
+            let c = self.at(self.pos);
+            if c == 10 || (c == 13 && self.at(self.pos + 1) == 10) {
+                self.pos += 1;
+            } else {
+                go = false;
+            }
+        }
+    }
+
+    fn end_of_line(&mut self) -> Result<(), String> {
+        self.skip_ws();
+        self.skip_comment();
+        if self.pos >= self.text.len() {
+            return Ok(());
+        }
+        if self.at(self.pos) == 13 && self.at(self.pos + 1) == 10 {
+            self.pos += 1;
+        }
+        if self.at(self.pos) != 10 {
+            return Err(self.fail(self.pos, "expected the end of the line"));
+        }
+        self.pos += 1;
+        Ok(())
+    }
+
+    fn new_node(&mut self, name: &str, kind: i64, state: i64) -> usize {
+        let id = self.nodes.len();
+        self.nodes.push(Node {
+            name: String::from(name), kind: kind, state: state, value: Json::null(), kids: Vec::new()
+        });
+        id
+    }
+
+    fn add_child(&mut self, parent: usize, name: &str, kind: i64, state: i64) -> usize {
+        let id = self.new_node(name, kind, state);
+        self.nodes[parent].kids.push(id);
+        self.index.insert(format!("{}/{}", parent, name), id);
+        id
+    }
+
+    fn find(&self, parent: usize, name: &str) -> Option<usize> {
+        self.index.get(format!("{}/{}", parent, name).as_str())
+    }
+
+    fn to_json(&self, id: usize) -> Json {
+        if self.nodes[id].kind == 2 {
+            return self.nodes[id].value.clone();
+        }
+        let table = self.nodes[id].kind == 0;
+        let mut out = if table {
+            Json::object()
+        } else {
+            Json::array()
+        };
+        let mut i: usize = 0;
+        while i < self.nodes[id].kids.len() {
+            let k = self.nodes[id].kids[i];
+            if table {
+                out.set(self.nodes[k].name.as_str(), self.to_json(k));
+            } else {
+                out.push(self.to_json(k));
+            }
+            i += 1;
+        }
+        out
+    }
+
+    fn hex(&mut self, n: usize) -> Result<u32, String> {
+        let start = self.pos;
+        let mut v: u32 = 0;
+        let mut i: usize = 0;
+        while i < n {
+            let d = digit_value(self.at(self.pos));
+            if d > 15 {
+                return Err(self.fail(start, "bad \\u escape"));
+            }
+            v = v * 16 + (d as u32);
+            self.pos += 1;
+            i += 1;
+        }
+        if v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF) {
+            return Err(self.fail(start, "escape is not a Unicode character"));
+        }
+        Ok(v)
+    }
+
+    // The text after an opening quote (or three), up to the closing one.
+    fn string_body(&mut self, q: u8, multi: bool, esc: bool) -> Result<String, String> {
+        let start = self.pos;
+        let mut out = String::new();
+        let mut seg = self.pos;
+        let mut done = false;
+        while !done {
+            let c = self.at(self.pos);
+            if self.pos >= self.text.len() {
+                return Err(self.fail(start, "string is never closed"));
+            }
+            if c == q {
+                let mut n: usize = 0;
+                while self.at(self.pos + n) == q && (multi || n < 1) {
+                    n += 1;
+                }
+                if !multi {
+                    append(&mut out, self.text.slice(seg, self.pos));
+                    self.pos += 1;
+                    done = true;
+                } else if n < 3 {
+                    self.pos += n;
+                } else if n > 5 {
+                    return Err(self.fail(self.pos, "too many quotes in a row"));
+                } else {
+                    append(&mut out, self.text.slice(seg, self.pos + n - 3));
+                    self.pos += n;
+                    done = true;
+                }
+            } else if c == 92 && esc {
+                append(&mut out, self.text.slice(seg, self.pos));
+                let at = self.pos;
+                self.pos += 1;
+                let e = self.at(self.pos);
+                self.pos += 1;
+                if e == 98 {
+                    out.push(8u8 as char);
+                } else if e == 116 {
+                    out.push('\t');
+                } else if e == 110 {
+                    out.push('\n');
+                } else if e == 102 {
+                    out.push(12u8 as char);
+                } else if e == 114 {
+                    out.push('\r');
+                } else if e == 34 {
+                    out.push('"');
+                } else if e == 92 {
+                    out.push('\\');
+                } else if e == 117 || e == 85 {
+                    let cp = self.hex(if e == 117 {
+                        4
+                    } else {
+                        8
+                    })?;
+                    out.push(cp as char);
+                } else if multi && (e == 32 || e == 9 || e == 10 || e == 13) {
+                    self.pos -= 1;
+                    while self.at(self.pos) == 32 || self.at(self.pos) == 9 || self.at(self.pos) == 13 || self.at(self.pos) == 10 {
+                        self.pos += 1;
+                    }
+                } else {
+                    return Err(self.fail(at, "unknown escape"));
+                }
+                seg = self.pos;
+            } else if (c < 32 && c != 9 && !(multi && (c == 10 || c == 13))) || c == 127 {
+                return Err(self.fail(self.pos, if c == 10 {
+                    "string is not closed on its line"
+                } else {
+                    "control character in a string"
+                }));
+            } else {
+                self.pos += 1;
+            }
+        }
+        Ok(out)
+    }
+
+    fn quoted(&mut self) -> Result<String, String> {
+        let q = self.at(self.pos);
+        let multi = self.at(self.pos + 1) == q && self.at(self.pos + 2) == q;
+        if multi {
+            self.pos += 3;
+            if self.at(self.pos) == 13 && self.at(self.pos + 1) == 10 {
+                self.pos += 1;
+            }
+            if self.at(self.pos) == 10 {
+                self.pos += 1;
+            }
+        } else {
+            self.pos += 1;
+        }
+        self.string_body(q, multi, q == 34)
+    }
+
+    fn parse_key(&mut self) -> Result<Vec<String>, String> {
+        let mut keys: Vec<String> = Vec::new();
+        let mut more = true;
+        while more {
+            self.skip_ws();
+            let c = self.at(self.pos);
+            if c == 34 || c == 39 {
+                if self.at(self.pos + 1) == c && self.at(self.pos + 2) == c {
+                    return Err(self.fail(self.pos, "a key cannot be a multi-line string"));
+                }
+                let k = self.quoted()?;
+                keys.push(k);
+            } else if is_bare(c) {
+                let s = self.pos;
+                while is_bare(self.at(self.pos)) {
+                    self.pos += 1;
+                }
+                keys.push(String::from(self.text.slice(s, self.pos)));
+            } else {
+                return Err(self.fail(self.pos, "expected a key"));
+            }
+            self.skip_ws();
+            if self.at(self.pos) == 46 {
+                self.pos += 1;
+            } else {
+                more = false;
+            }
+        }
+        if keys.len() > 200 {
+            return Err(self.fail(self.pos, "key path is longer than 200 parts"));
+        }
+        Ok(keys)
+    }
+
+    fn scalar(&mut self) -> Result<Json, String> {
+        let start = self.pos;
+        let mut c = self.at(self.pos);
+        while self.pos < self.text.len() && c != 32 && c != 9 && c != 10 && c != 13 && c != 44 && c != 93 && c != 125 && c != 35 {
+            self.pos += 1;
+            c = self.at(self.pos);
+        }
+        // A date and a time may be apart by a space.
+        if self.pos - start == 10 && self.at(start + 4) == 45 && self.at(self.pos) == 32 && is_digit(self.at(self.pos + 1)) {
+            self.pos += 1;
+            c = self.at(self.pos);
+            while self.pos < self.text.len() && c != 32 && c != 9 && c != 10 && c != 13 && c != 44 && c != 93 && c != 125 && c != 35 {
+                self.pos += 1;
+                c = self.at(self.pos);
+            }
+        }
+        let tok = self.text.slice(start, self.pos);
+        if tok.len() == 0 {
+            return Err(self.fail(start, "expected a value"));
+        }
+        if tok == "true" || tok == "false" {
+            return Ok(Json::bool(tok == "true"));
+        }
+        if tok == "inf" || tok == "+inf" {
+            return Ok(Json::float(1.0 / 0.0));
+        }
+        if tok == "-inf" {
+            return Ok(Json::float(-1.0 / 0.0));
+        }
+        if tok == "nan" || tok == "+nan" || tok == "-nan" {
+            return Ok(Json::float(0.0 / 0.0));
+        }
+        let first = tok.as_bytes()[0];
+        let b = tok.as_bytes();
+        if is_digit(first) && b.len() >= 8 && (b[4] == 45 || b[2] == 58) {
+            let mut i: usize = 0;
+            while i < b.len() {
+                let d = b[i];
+                if !(is_digit(d) || d == 45 || d == 58 || d == 46 || d == 84 || d == 116 || d == 90 || d == 122 || d == 43 || d == 32) {
+                    return Err(self.fail(start, format!("bad date or time `{}`", tok).as_str()));
+                }
+                i += 1;
+            }
+            return Ok(Json::str(String::from(tok)));
+        }
+        match number(tok) {
+            Some(j) => Ok(j),
+            None => Err(self.fail(start, format!("bad number or value `{}`", tok).as_str())),
+        }
+    }
+
+    fn array(&mut self, depth: usize) -> Result<Json, String> {
+        self.pos += 1;
+        let mut arr = Json::array();
+        let mut more = true;
+        while more {
+            self.skip_trivia();
+            if self.at(self.pos) == 93 {
+                self.pos += 1;
+                more = false;
+            } else {
+                let v = self.value(depth + 1)?;
+                arr.push(v);
+                self.skip_trivia();
+                if self.at(self.pos) == 44 {
+                    self.pos += 1;
+                } else if self.at(self.pos) == 93 {
+                    self.pos += 1;
+                    more = false;
+                } else {
+                    return Err(self.fail(self.pos, "expected `,` or `]` in an array"));
+                }
+            }
+        }
+        Ok(arr)
+    }
+
+    fn inline_table(&mut self, depth: usize) -> Result<Json, String> {
+        let id = self.new_node("", 0, 3);
+        self.pos += 1;
+        self.skip_ws();
+        if self.at(self.pos) == 125 {
+            self.pos += 1;
+            return Ok(self.to_json(id));
+        }
+        let mut more = true;
+        while more {
+            self.key_value(id, depth + 1)?;
+            self.skip_ws();
+            if self.at(self.pos) == 44 {
+                self.pos += 1;
+            } else if self.at(self.pos) == 125 {
+                self.pos += 1;
+                more = false;
+            } else {
+                return Err(self.fail(self.pos, "expected `,` or `}` in an inline table"));
+            }
+        }
+        Ok(self.to_json(id))
+    }
+
+    fn value(&mut self, depth: usize) -> Result<Json, String> {
+        if depth > 100 {
+            return Err(self.fail(self.pos, "values are nested more than 100 deep"));
+        }
+        let c = self.at(self.pos);
+        if c == 34 || c == 39 {
+            let s = self.quoted()?;
+            return Ok(Json::str(s));
+        }
+        if c == 91 {
+            return self.array(depth);
+        }
+        if c == 123 {
+            return self.inline_table(depth);
+        }
+        self.scalar()
+    }
+
+    fn key_value(&mut self, base: usize, depth: usize) -> Result<(), String> {
+        let start = self.pos;
+        let keys = self.parse_key()?;
+        self.skip_ws();
+        if self.at(self.pos) != 61 {
+            return Err(self.fail(self.pos, "expected `=` after the key"));
+        }
+        self.pos += 1;
+        self.skip_ws();
+        let v = self.value(depth)?;
+        let mut cur = base;
+        let mut i: usize = 0;
+        while i + 1 < keys.len() {
+            match self.find(cur, keys[i].as_str()) {
+                Some(c) => {
+                    if self.nodes[c].kind != 0 || self.nodes[c].state != 2 {
+                        return Err(self.fail(start, format!("`{}` is already defined and is not a table made by dotted keys", join(&keys)).as_str()));
+                    }
+                    cur = c;
+                }
+                None => {
+                    cur = self.add_child(cur, keys[i].as_str(), 0, 2);
+                }
+            }
+            i += 1;
+        }
+        let last = keys[keys.len() - 1].as_str();
+        if self.find(cur, last).is_some() {
+            return Err(self.fail(start, format!("key `{}` is defined twice", join(&keys)).as_str()));
+        }
+        let id = self.add_child(cur, last, 2, 0);
+        self.nodes[id].value = v;
+        Ok(())
+    }
+
+    // Goes down the names of a header to the table that holds the last one.
+    fn walk(&mut self, keys: &Vec<String>, start: usize) -> Result<usize, String> {
+        let mut cur: usize = 0;
+        let mut i: usize = 0;
+        while i + 1 < keys.len() {
+            match self.find(cur, keys[i].as_str()) {
+                Some(c) => {
+                    if self.nodes[c].kind == 1 {
+                        let n = self.nodes[c].kids.len();
+                        cur = self.nodes[c].kids[n - 1];
+                    } else if self.nodes[c].kind == 0 && (self.nodes[c].state == 0 || self.nodes[c].state == 1) {
+                        cur = c;
+                    } else {
+                        return Err(self.fail(start, format!("`{}` is not a table that can hold `{}`", keys[i], join(keys)).as_str()));
+                    }
+                }
+                None => {
+                    cur = self.add_child(cur, keys[i].as_str(), 0, 0);
+                }
+            }
+            i += 1;
+        }
+        Ok(cur)
+    }
+
+    fn header(&mut self) -> Result<usize, String> {
+        let start = self.pos;
+        let array = self.at(self.pos + 1) == 91;
+        self.pos += if array {
+            2
+        } else {
+            1
+        };
+        let keys = self.parse_key()?;
+        if self.at(self.pos) != 93 || (array && self.at(self.pos + 1) != 93) {
+            return Err(self.fail(self.pos, "expected `]` at the end of the header"));
+        }
+        self.pos += if array {
+            2
+        } else {
+            1
+        };
+        self.end_of_line()?;
+        let parent = self.walk(&keys, start)?;
+        let last = keys[keys.len() - 1].as_str();
+        let found = self.find(parent, last);
+        if !array {
+            return match found {
+                Some(c) => {
+                    if self.nodes[c].kind != 0 || self.nodes[c].state != 0 {
+                        return Err(self.fail(start, format!("table `{}` is defined twice", join(&keys)).as_str()));
+                    }
+                    self.nodes[c].state = 1;
+                    Ok(c)
+                }
+                None => Ok(self.add_child(parent, last, 0, 1)),
+            };
+        }
+        let arr = match found {
+            Some(c) => {
+                if self.nodes[c].kind != 1 {
+                    return Err(self.fail(start, format!("`{}` is already defined and is not an array of tables", join(&keys)).as_str()));
+                }
+                c
+            }
+            None => self.add_child(parent, last, 1, 0),
+        };
+        let el = self.new_node("", 0, 1);
+        self.nodes[arr].kids.push(el);
+        Ok(el)
+    }
+}
+
+// Digits with `_` only between two digits; None when it is not one.
+fn digits(tok: &str, radix: i64) -> Option<String> {
+    let b = tok.as_bytes();
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < b.len() {
+        if b[i] == 95 {
+            if i == 0 || i + 1 >= b.len() || digit_value(b[i - 1]) >= radix || digit_value(b[i + 1]) >= radix {
+                return None;
+            }
+        } else {
+            out.push(b[i] as char);
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+fn number(tok: &str) -> Option<Json> {
+    let b = tok.as_bytes();
+    let radix: i64 = if tok.starts_with("0x") {
+        16
+    } else if tok.starts_with("0o") {
+        8
+    } else if tok.starts_with("0b") {
+        2
+    } else {
+        10
+    };
+    if radix != 10 {
+        let d = digits(tok.slice(2, tok.len()), radix)?;
+        let db = d.as_bytes();
+        let mut acc: i64 = 0;
+        let mut i: usize = 0;
+        if db.len() == 0 {
+            return None;
+        }
+        while i < db.len() {
+            let v = digit_value(db[i]);
+            if v >= radix || acc > (9223372036854775807 - v) / radix {
+                return None;
+            }
+            acc = acc * radix + v;
+            i += 1;
+        }
+        return Some(Json::int(acc));
+    }
+    let neg = b[0] == 45;
+    let body = if b[0] == 45 || b[0] == 43 {
+        tok.slice(1, tok.len())
+    } else {
+        tok
+    };
+    let clean = digits(body, 10)?;
+    let c = clean.as_bytes();
+    let mut i: usize = 0;
+    while i < c.len() && is_digit(c[i]) {
+        i += 1;
+    }
+    if i == 0 || (i > 1 && c[0] == 48) {
+        return None;
+    }
+    let mut float = false;
+    if i < c.len() && c[i] == 46 {
+        float = true;
+        i += 1;
+        let s = i;
+        while i < c.len() && is_digit(c[i]) {
+            i += 1;
+        }
+        if i == s {
+            return None;
+        }
+    }
+    if i < c.len() && (c[i] == 101 || c[i] == 69) {
+        float = true;
+        i += 1;
+        if i < c.len() && (c[i] == 43 || c[i] == 45) {
+            i += 1;
+        }
+        let s = i;
+        while i < c.len() && is_digit(c[i]) {
+            i += 1;
+        }
+        if i == s {
+            return None;
+        }
+    }
+    if i != c.len() {
+        return None;
+    }
+    let text = if neg {
+        format!("-{}", clean)
+    } else {
+        clean
+    };
+    if float {
+        Some(Json::float(text.parse_f64()?))
+    } else {
+        Some(Json::int(text.parse_i64()?))
+    }
+}
+
+/// Reads TOML text into a Json object. Dates and times stay text.
+pub fn parse(text: &str) -> Result<Json, String> {
+    let mut p = Parser {
+        text: String::from(text), pos: 0, nodes: Vec::new(), index: Map::new()
+    };
+    p.new_node("", 0, 1);
+    if p.text.starts_with("\u{FEFF}") {
+        p.pos = 3;
+    }
+    let mut cur: usize = 0;
+    while p.pos < p.text.len() {
+        p.skip_ws();
+        let c = p.at(p.pos);
+        if c == 35 {
+            p.skip_comment();
+        } else if c == 10 || c == 13 {
+            if c == 13 && p.at(p.pos + 1) != 10 {
+                return Err(p.fail(p.pos, "a carriage return without a line feed"));
+            }
+            p.pos += if c == 13 {
+                2
+            } else {
+                1
+            };
+        } else if c == 91 {
+            cur = p.header()?;
+        } else if p.pos < p.text.len() {
+            p.key_value(cur, 0)?;
+            p.end_of_line()?;
+        }
+    }
+    Ok(p.to_json(0))
+}
+
+fn value_end(text: &str, i: usize) -> usize {
+    let b = text.as_bytes();
+    let mut j = i;
+    if b[i] == 34 {
+        j += 1;
+        while j < b.len() && b[j] != 34 {
+            j += if b[j] == 92 {
+                2
+            } else {
+                1
+            };
+        }
+        return j + 1;
+    }
+    if b[i] == 123 || b[i] == 91 {
+        let mut depth: i64 = 0;
+        while j < b.len() {
+            if b[j] == 34 {
+                j = value_end(text, j);
+            } else {
+                if b[j] == 123 || b[j] == 91 {
+                    depth += 1;
+                } else if b[j] == 125 || b[j] == 93 {
+                    depth -= 1;
+                }
+                j += 1;
+            }
+            if depth == 0 {
+                return j;
+            }
+        }
+        return j;
+    }
+    while j < b.len() && b[j] != 44 && b[j] != 125 && b[j] != 93 {
+        j += 1;
+    }
+    j
+}
+
+fn key_text(text: &str, s: usize, e: usize) -> String {
+    let inner = text.slice(s + 1, e - 1);
+    let b = inner.as_bytes();
+    let mut bare = b.len() > 0;
+    let mut i: usize = 0;
+    while i < b.len() {
+        bare = bare && is_bare(b[i]);
+        i += 1;
+    }
+    String::from(if bare {
+        inner
+    } else {
+        text.slice(s, e)
+    })
+}
+
+// An array that is not empty and holds only objects becomes `[[name]]` tables.
+fn all_objects(text: &str, s: usize) -> bool {
+    let b = text.as_bytes();
+    if b[s] != 91 || b[s + 1] == 93 {
+        return false;
+    }
+    let mut i = s + 1;
+    while b[i] != 93 {
+        if b[i] == 44 {
+            i += 1;
+        }
+        if b[i] != 123 {
+            return false;
+        }
+        i = value_end(text, i);
+    }
+    true
+}
+
+fn inline(text: &str, s: usize, path: &str, out: &mut String) -> Result<usize, String> {
+    let b = text.as_bytes();
+    let c = b[s];
+    if c == 110 {
+        return Err(format!("`{}`: null has no form in TOML", path));
+    }
+    if c != 123 && c != 91 {
+        let e = value_end(text, s);
+        append(out, text.slice(s, e));
+        return Ok(e);
+    }
+    let close: u8 = if c == 123 {
+        125
+    } else {
+        93
+    };
+    out.push(c as char);
+    let mut i = s + 1;
+    let mut first = true;
+    while b[i] != close {
+        if b[i] == 44 {
+            i += 1;
+        }
+        out.push_str(if first {
+            " "
+        } else {
+            ", "
+        });
+        first = false;
+        if c == 123 {
+            let ke = value_end(text, i);
+            append(out, key_text(text, i, ke).as_str());
+            out.push_str(" = ");
+            i = ke + 1;
+        }
+        i = inline(text, i, path, out)?;
+    }
+    out.push_str(if first {
+        ""
+    } else {
+        " "
+    });
+    out.push(close as char);
+    Ok(i + 1)
+}
+
+fn table(text: &str, s: usize, path: &str, out: &mut String) -> Result<(), String> {
+    let b = text.as_bytes();
+    let mut pass: i64 = 0;
+    while pass < 2 {
+        let mut i = s + 1;
+        while b[i] != 125 {
+            if b[i] == 44 {
+                i += 1;
+            }
+            let ke = value_end(text, i);
+            let key = key_text(text, i, ke);
+            let full = if path.len() == 0 {
+                key.clone()
+            } else {
+                format!("{}.{}", path, key)
+            };
+            let vs = ke + 1;
+            let ve = value_end(text, vs);
+            let sub = b[vs] == 123;
+            let subs = all_objects(text, vs);
+            if pass == 0 && !sub && !subs {
+                append(out, key.as_str());
+                out.push_str(" = ");
+                inline(text, vs, full.as_str(), out)?;
+                out.push('\n');
+            } else if pass == 1 && sub {
+                out.push_str(format!("\n[{}]\n", full).as_str());
+                table(text, vs, full.as_str(), out)?;
+            } else if pass == 1 && subs {
+                let mut j = vs + 1;
+                while b[j] != 93 {
+                    if b[j] == 44 {
+                        j += 1;
+                    }
+                    out.push_str(format!("\n[[{}]]\n", full).as_str());
+                    table(text, j, full.as_str(), out)?;
+                    j = value_end(text, j);
+                }
+            }
+            i = ve;
+        }
+        pass += 1;
+    }
+    Ok(())
+}
+
+/// Writes a Json object as TOML: values first, then `[tables]` and `[[arrays of tables]]`.
+pub fn write(value: &Json) -> Result<String, String> {
+    if !value.is_object() {
+        return Err(String::from("only a Json object can be written as TOML"));
+    }
+    write_text(value.stringify().as_str())
+}
+
+/// The same from the text of a Json object. A number stays as it is written there: 0.0 does not become 0.
+pub fn write_text(text: &str) -> Result<String, String> {
+    if !text.starts_with("{") {
+        return Err(String::from("only a Json object can be written as TOML"));
+    }
+    let mut out = String::new();
+    table(text, 0, "", &mut out)?;
+    Ok(out)
+}
+
+fn show(text: &str) -> String {
+    std::json::stringify_canonical(parse(text).unwrap())
+}
+
+fn err(text: &str) -> String {
+    parse(text).unwrap_err()
+}
+
+#[test]
+fn scalars_and_comments() {
+    let t = "# top\na = 1_000 # c\nb = 0xDEAD_beef\nc = 0o17\nd = 0b101\ne = -17\nf = +3.5\ng = 1e3\nh = 6.02_2e+2\ni = true\nj = false\n";
+    assert_eq!(show(t), "{\"a\":1000,\"b\":3735928559,\"c\":15,\"d\":5,\"e\":-17,\"f\":3.5,\"g\":1000,\"h\":602.2,\"i\":true,\"j\":false}");
+    assert_eq!(show(""), "{}");
+    assert_eq!(show("# only a comment"), "{}");
+    assert_eq!(parse("a = -9223372036854775808\r\nb = 0\r\n").unwrap().stringify(), "{\"a\":-9223372036854775808,\"b\":0}");
+}
+
+#[test]
+fn strings_of_every_kind() {
+    assert_eq!(show("a = \"t\\tq\\\"\\\\ \\u00E9 \\U0001F600\""), "{\"a\":\"t\\tq\\\"\\\\ é 😀\"}");
+    assert_eq!(show("a = 'C:\\no\\escape'"), "{\"a\":\"C:\\\\no\\\\escape\"}");
+    assert_eq!(show("a = \"\"\"\nline1\nline2 \\\n    joined\"\"\""), "{\"a\":\"line1\\nline2 joined\"}");
+    assert_eq!(show("a = '''\nraw \\n\n'''"), "{\"a\":\"raw \\\\n\\n\"}");
+    assert_eq!(show("a = \"\"\"x\"\"\"\""), "{\"a\":\"x\\\"\"}");
+    assert_eq!(show("a = \"\"\n\"b é\" = '日本'"), "{\"a\":\"\",\"b é\":\"日本\"}");
+}
+
+#[test]
+fn tables_arrays_and_dates() {
+    let t = "title = \"x\"\n[owner]\nname = \"Ada\"\ndob = 1979-05-27T07:32:00-08:00\nat = 1979-05-27 07:32:00\n[a.b]\nc = 1\n[a]\nd = 2\n[[p]]\nn = 1\n[[p]]\nn = 2\n[p.sub]\nz = true\n[[p]]\n";
+    assert_eq!(show(t), "{\"a\":{\"b\":{\"c\":1},\"d\":2},\"owner\":{\"at\":\"1979-05-27 07:32:00\",\"dob\":\"1979-05-27T07:32:00-08:00\",\"name\":\"Ada\"},\"p\":[{\"n\":1},{\"n\":2,\"sub\":{\"z\":true}},{}],\"title\":\"x\"}");
+}
+
+#[test]
+fn inline_tables_dotted_keys_and_long_arrays() {
+    let t = "a.b.c = 1\na.b.d = 2\npoint = { x = 1, y.z = [1, 2] }\nlist = [\n  1, # one\n  2,\n  [3, \"x\"],\n  { k = \"v\" },\n]\nempty = []\ne2 = {}\n[t]\nx.y = 1\n";
+    assert_eq!(show(t), "{\"a\":{\"b\":{\"c\":1,\"d\":2}},\"e2\":{},\"empty\":[],\"list\":[1,2,[3,\"x\"],{\"k\":\"v\"}],\"point\":{\"x\":1,\"y\":{\"z\":[1,2]}},\"t\":{\"x\":{\"y\":1}}}");
+}
+
+#[test]
+fn errors_name_the_line() {
+    assert_eq!(err("a = 1\nb = 2\na = 3\n"), "line 3: key `a` is defined twice");
+    assert_eq!(err("[t]\nx = 1\n[t]\n"), "line 3: table `t` is defined twice");
+    assert_eq!(err("a.b = 1\na.b.c = 2\n"), "line 2: `a.b.c` is already defined and is not a table made by dotted keys");
+    assert_eq!(err("a = 1\n[a]\n"), "line 2: table `a` is defined twice");
+    assert_eq!(err("a = {x = 1}\n[a.y]\n"), "line 2: `a` is not a table that can hold `a.y`");
+    assert_eq!(err("a = 1\nb =\n"), "line 2: expected a value");
+    assert_eq!(err("a = 1 2\n"), "line 1: expected the end of the line");
+    assert_eq!(err("\n\na = 007\n"), "line 3: bad number or value `007`");
+    assert_eq!(err("a = 1__0\n"), "line 1: bad number or value `1__0`");
+    assert_eq!(err("a = 1.\n"), "line 1: bad number or value `1.`");
+    assert_eq!(err("a = 9223372036854775808\n"), "line 1: bad number or value `9223372036854775808`");
+    assert_eq!(err("a = \"x\n"), "line 1: string is not closed on its line");
+    assert_eq!(err("x = 1\na = \"\"\"x\ny\n"), "line 2: string is never closed");
+    assert_eq!(err("a = \"\\q\"\n"), "line 1: unknown escape");
+    assert_eq!(err("a = \"\\uD800\"\n"), "line 1: escape is not a Unicode character");
+    assert_eq!(err("a = [1, 2\n"), "line 2: expected `,` or `]` in an array");
+    assert_eq!(err("a = {x = 1\n"), "line 1: expected `,` or `}` in an inline table");
+    assert_eq!(err("[a\n"), "line 1: expected `]` at the end of the header");
+    assert_eq!(err("= 1\n"), "line 1: expected a key");
+    assert_eq!(err("a b = 1\n"), "line 1: expected `=` after the key");
+    assert_eq!(err("a = 1\n[[a]]\n"), "line 2: `a` is already defined and is not an array of tables");
+    assert_eq!(err("a = 1979-13-xx\n"), "line 1: bad date or time `1979-13-xx`");
+}
+
+#[test]
+fn not_ascii_and_depth() {
+    assert_eq!(show("\"日本語\" = \"héllo\"\n# ünï\n"), "{\"日本語\":\"héllo\"}");
+    assert_eq!(err("é = 1"), "line 1: expected a key");
+    let mut deep = String::from("a = ");
+    let mut i: usize = 0;
+    while i < 200 {
+        deep.push('[');
+        i += 1;
+    }
+    assert_eq!(err(deep.as_str()), "line 1: values are nested more than 100 deep");
+}
+
+#[test]
+fn writing() {
+    let j = std::json::parse("{\"b\":{\"x\":[1,2],\"s\":\"q\\\"\\n\"},\"a\":1.5,\"l\":[{\"n\":1},{\"n\":2,\"t\":{\"z\":true}}],\"mix\":[1,{\"k\":[]}],\"odd key\":\"é\"}").unwrap();
+    let text = write(&j).unwrap();
+    assert_eq!(text, "a = 1.5\nmix = [ 1, { k = [] } ]\n\"odd key\" = \"é\"\n\n[b]\nx = [ 1, 2 ]\ns = \"q\\\"\\n\"\n\n[[l]]\nn = 1\n\n[[l]]\nn = 2\n\n[l.t]\nz = true\n");
+    assert_eq!(std::json::stringify_canonical(parse(text.as_str()).unwrap()), std::json::stringify_canonical(j));
+    assert_eq!(write(&std::json::parse("{}").unwrap()).unwrap(), "");
+    assert_eq!(write(&std::json::parse("{\"a\":{\"b\":null}}").unwrap()).unwrap_err(), "`a.b`: null has no form in TOML");
+    assert_eq!(write(&std::json::parse("[1]").unwrap()).unwrap_err(), "only a Json object can be written as TOML");
+}
+
+#[test]
+fn large_input() {
+    let mut text = String::new();
+    let mut i: usize = 0;
+    while i < 33400 {
+        text.push_str(format!("[[item]]\nid = {}\nname = \"n {}\"\n", i, i).as_str());
+        i += 1;
+    }
+    let j = parse(text.as_str()).unwrap();
+    assert_eq!(j.get("item").len(), 33400);
+    assert_eq!(j.get("item").at(33399).get("name").as_str().unwrap(), "n 33399");
+}

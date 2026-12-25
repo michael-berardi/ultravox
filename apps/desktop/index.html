@@ -34,7 +34,7 @@
         const status = document.getElementById("boot-status");
         if (status) status.textContent = `UltraVox could not start: ${bounded}`;
         try {
-          window.__TAURI_INTERNALS__
+          window.bezel
             ?.invoke("report_frontend_error", { message: bounded })
             ?.catch(() => undefined);
         } catch {

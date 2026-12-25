@@ -8,26 +8,23 @@
 # Use this list for Pro-only core files that must not ship in the public
 # source tree (for example a voice-studio core file if it moves behind the
 # Pro module). The export script additionally always drops the two Pro module
-# roots (apps/desktop/src-tauri/src/pro/ and apps/desktop/src/pro/) and the
+# roots (clack/app/src/pro/ and apps/desktop/src/pro/) and the
 # release/ artifacts.
 
 # Private release, notary, and organization tooling:
 Scripts/build-organization-bundle
-Scripts/mirror-control
 Scripts/publish-release.sh
 Scripts/tests/publish-contract.sh
 
 # Internal identity-recovery operations and mock security fixtures:
 docs/recovery-release.md
 Scripts/tests/recovery-publish.py
-Scripts/tests/recovery-bridge.py
-Scripts/tests/recovery-guard.py
 
 # Internal licensing contract (names private keychain items):
 docs/pro-licensing.md
 
 # Voice Studio core (compiled only with the Pro feature):
-crates/ultravox-core/src/voice_studio.rs
+clack/core/src/voice_studio.clack
 
 # Tracked local QA evidence remains private (exclude this exact directory).
 .local-qa/

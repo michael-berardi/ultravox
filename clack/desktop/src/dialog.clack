@@ -1,0 +1,62 @@
+extern "C" {
+    #[axiom]
+    fn desktop_dialog(options: &str) -> String;
+}
+
+/// Asks for a file or folder. `options` are Bezel's: title, extensions, directory, multiple, defaultPath. The answer is a path, a
+/// list with `multiple`, or null. Any thread; headless it is always null.
+pub fn open(options: serde_json::Value) -> Result<serde_json::Value, String> {
+    let text = unsafe {
+        desktop_dialog(&options.to_string())
+    };
+    if text.starts_with("!") {
+        return Err(text[1..].to_string());
+    }
+    match serde_json::from_str(&text) {
+        Ok(value) => Ok(value),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// In Tauri a trait that gives the app `dialog()`; here the app has it.
+pub struct DialogExt;
+
+pub struct Dialog {
+    pub seal: bool,
+}
+impl Dialog {
+    pub fn file(&self) -> FileDialogBuilder {
+        FileDialogBuilder { title: String::new() }
+    }
+}
+pub struct FileDialogBuilder {
+    title: String,
+}
+impl FileDialogBuilder {
+    pub fn set_title(mut self, title: &str) -> FileDialogBuilder {
+        self.title = title.to_string();
+        self
+    }
+    /// None when the user cancels.
+    pub fn blocking_pick_folders(self) -> Option<Vec<FilePath>> {
+        let chosen = match open(serde_json::json!({ "title": self.title, "directory": true, "multiple": true })) {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("[desktop] the dialog could not open: {}", error);
+                return None;
+            }
+        };
+        let list = chosen.as_array()?;
+        let mut paths: Vec<FilePath> = Vec::new();
+        for one in list {
+            paths.push(FilePath { path: one.as_str().unwrap_or("").to_string() });
+        }
+        Some(paths)
+    }
+}
+pub struct FilePath {
+    path: String,
+}
+impl FilePath {
+    pub fn into_path(self) -> Result<std::path::PathBuf, String> { Ok(std::path::PathBuf::from(self.path)) }
+}

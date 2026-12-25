@@ -1,11 +1,9 @@
 # Gitleaks allowlist for UltraVox.
 #
 # Everything listed here was reviewed by the release audit (2026-08-26):
-# - target/          cargo build artifacts (gitignored, scanned by accident)
-# - asian-autocorrect/  vendored upstream library; hits are its own test
-#                       fixtures and bundled yarn runtime, not LDS secrets
-# - crates/ultravox-macos-bridge/native/**/checkouts  upstream FluidAudio
+# - swift/**/checkouts  upstream FluidAudio
 #                       checkout documentation examples
+# - native/vendor/zstd/  upstream C; the hits are its hash code (data_key)
 # - placeholder stripe tokens in test fixtures (sequential digits) are
 #   deliberately fake; never add real ones here.
 #
@@ -18,8 +16,7 @@ useDefault = true
 [allowlist]
 description = "Build output and vendored upstream sources"
 paths = [
-  '''(^|/)target/''',
-  '''(^|/)asian-autocorrect/''',
-  '''crates/ultravox-macos-bridge/native/.*/\.build/''',
+  '''(^|/)native/vendor/zstd/zstddeclib\.c$''',
+  '''swift/.*/\.build/''',
   '''(^|/)\.build/checkouts/''',
 ]

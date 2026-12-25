@@ -40,13 +40,13 @@ done
 for file in "$VERIFY_APP" "$VERIFY_PKG" "$BUILD_PKG"; do
   assert_contains "$file" 'com.paretocybernetics.ultravox'
 done
-assert_contains "$ROOT_DIR/apps/desktop/src-tauri/Info.plist" 'UltraVox uses Screen &amp; System Audio Recording'
-assert_contains "$ROOT_DIR/apps/desktop/src-tauri/Info.plist" '<string>UltraVox</string>'
-assert_contains "$ROOT_DIR/apps/desktop/src-tauri/Info.plist" 'CFBundleDisplayName'
-assert_not_contains "$ROOT_DIR/apps/desktop/src-tauri/Info.plist" 'UltraTerm'
-assert_contains "$ROOT_DIR/apps/desktop/src-tauri/src/commands.rs" 'Screen Recording access is disabled for UltraVox'
-assert_not_contains "$ROOT_DIR/apps/desktop/src-tauri/src/commands.rs" 'Screen Recording access is disabled for UltraTerm'
-assert_contains "$ROOT_DIR/apps/desktop/src-tauri/src/commands.rs" 'Privacy_ScreenCapture'
+assert_contains "$ROOT_DIR/apps/desktop/macos/Info.plist" 'UltraVox uses Screen &amp; System Audio Recording'
+assert_contains "$ROOT_DIR/apps/desktop/macos/Info.plist" '<string>UltraVox</string>'
+assert_contains "$ROOT_DIR/apps/desktop/macos/Info.plist" 'CFBundleDisplayName'
+assert_not_contains "$ROOT_DIR/apps/desktop/macos/Info.plist" 'UltraTerm'
+assert_contains "$ROOT_DIR/clack/app/src/commands.clack" 'Screen Recording access is disabled for UltraVox'
+assert_not_contains "$ROOT_DIR/clack/app/src/commands.clack" 'Screen Recording access is disabled for UltraTerm'
+assert_contains "$ROOT_DIR/clack/app/src/commands.clack" 'Privacy_ScreenCapture'
 assert_contains "$PACKAGE_RELEASE" 'verify-app.sh'
 for file in "$VERIFY_APP" "$VERIFY_PKG"; do
   assert_contains "$file" 'T63VT9UAY2'
@@ -68,6 +68,7 @@ assert_contains "$BUILD_PKG" '<key>BundleIsRelocatable</key><false/>'
 assert_contains "$VERIFY_PKG" 'count(/pkg-info/relocate/bundle)'
 assert_contains "$BUILD_PKG" 'Refusing to produce an unsigned production package'
 assert_not_contains "$BUILD_PKG" '--requirements'
+assert_contains "$BUILD_PKG" 'unset APPLE_SIGNING_IDENTITY APPLE_INSTALLER_SIGNING_IDENTITY'
 assert_contains "$PACKAGE_RELEASE" 'APPLE_SIGNING_IDENTITY:?APPLE_SIGNING_IDENTITY is required'
 assert_contains "$PACKAGE_RELEASE" 'APPLE_INSTALLER_SIGNING_IDENTITY:?APPLE_INSTALLER_SIGNING_IDENTITY is required'
 assert_contains "$PACKAGE_RELEASE" 'NOTARYTOOL_PROFILE:?NOTARYTOOL_PROFILE is required'
@@ -87,23 +88,17 @@ assert_not_contains "$VERIFY_APP" 'APP_ADAPTER_FRAMEWORK'
 assert_contains "$PACKAGE_RELEASE" 'PAYLOAD_NAME="UltraVox-${PLATFORM}"'
 assert_contains "$PACKAGE_RELEASE" 'STABLE_PKG="${OUTPUT_DIR}/UltraVox-${PLATFORM}.pkg"'
 assert_contains "$PACKAGE_RELEASE" 'for family in UltraVox-Light UltraVox-Pro; do'
-assert_contains "$PACKAGE_RELEASE" 'custom-protocol,ultravox-pro'
+assert_contains "$PACKAGE_RELEASE" 'clack/app/src/pro'
 assert_not_contains "$PACKAGE_RELEASE" 'UltraVox-Pro-macos'
 assert_not_contains "$PACKAGE_RELEASE" 'UltraVox-Light-macos'
 assert_contains "$BUILD_PKG" 'PKG_PRODUCT="UltraVox"'
 assert_not_contains "$BUILD_PKG" 'UltraVox-Pro'
 assert_contains "$BUILD_PKG" 'UltraVox Light.app'
 assert_contains "$BUILD_PKG" 'UltraVox Pro.app'
-# 0.13.8 runs as the former bridge identity, so the 0.13.3 bridge guard is gone.
-assert_not_contains "$ROOT_DIR/apps/desktop/src-tauri/src/lib.rs" 'bridge_guard'
-if [[ -e "$ROOT_DIR/apps/desktop/src-tauri/src/bridge_guard.rs" ]]; then
-  echo "release contract: bridge_guard.rs must stay removed" >&2
-  exit 1
-fi
-assert_contains "$ROOT_DIR/apps/desktop/src-tauri/src/legacy_migration.rs" 'const IDENTIFIER_PREFIX: &str = "com.paretocybernetics.";'
+assert_contains "$ROOT_DIR/clack/app/src/legacy_migration.clack" 'const IDENTIFIER_PREFIX: &str = "com.paretocybernetics.";'
 assert_not_contains "$ROOT_DIR/README.md" '/releases/latest'
 # Download links name the exact release tag, never legacy latest.
-assert_contains "$ROOT_DIR/README.md" '/releases/tag/v0.13.10'
+assert_contains "$ROOT_DIR/README.md" '/releases/tag/v0.14.0'
 # README Privacy is a short summary (<= 6 non-empty lines) linking PRIVACY.md,
 # which carries the detail; docs/updates.md no longer claims a long README section.
 privacy_lines="$(awk '/^## Privacy$/{f=1;next} /^## /{f=0} f && NF' "$ROOT_DIR/README.md" | wc -l | tr -d ' ')"
@@ -119,19 +114,19 @@ for detail in 'ultravox-update-check' 'ULTRAVOX_NO_UPDATE_CHECK=1' 'software.par
 done
 assert_not_contains "$ROOT_DIR/docs/updates.md" 'Disclosure scope'
 # Expired-leftover sweep (PRIVACY.md lifetime table) runs a minute after launch.
-assert_contains "$ROOT_DIR/apps/desktop/src-tauri/src/lib.rs" 'retention::spawn_settled_cleanup'
+assert_contains "$ROOT_DIR/clack/app/src/lib.clack" 'retention::spawn_settled_cleanup'
 assert_contains "$ROOT_DIR/PRIVACY.md" 'how long it lasts'
 assert_not_contains "$ROOT_DIR/docs/updates.md" 'intentionally keeps a longer'
 # Update contract v1 (docs/updates.md): daily anonymous opt-out check, opt-in install.
 assert_contains "$ROOT_DIR/docs/updates.md" '<!-- update-contract: v1 -->'
 assert_contains "$ROOT_DIR/README.md" '(docs/updates.md)'
-assert_contains "$ROOT_DIR/CHANGELOG.md" '## 0.13.10'
-assert_contains "$ROOT_DIR/apps/desktop/src-tauri/src/update.rs" 'const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;'
-assert_contains "$ROOT_DIR/apps/desktop/src-tauri/src/update.rs" 'const CHECK_TIMEOUT: Duration = Duration::from_secs(4);'
-assert_contains "$ROOT_DIR/apps/desktop/src-tauri/src/update.rs" 'const CHECK_USER_AGENT: &str = "ultravox-update-check";'
-assert_contains "$ROOT_DIR/apps/desktop/src-tauri/src/update.rs" 'pub const NO_UPDATE_CHECK_ENV: &str = "ULTRAVOX_NO_UPDATE_CHECK";'
-assert_contains "$ROOT_DIR/apps/desktop/src-tauri/src/update.rs" 'fn checks_default_on_and_auto_install_defaults_off()'
-assert_contains "$ROOT_DIR/apps/desktop/src-tauri/src/commands.rs" 'update::gated_check('
+assert_contains "$ROOT_DIR/CHANGELOG.md" '## 0.14.0'
+assert_contains "$ROOT_DIR/clack/app/src/update.clack" 'const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;'
+assert_contains "$ROOT_DIR/clack/app/src/update.clack" 'const CHECK_TIMEOUT: Duration = Duration::from_secs(4);'
+assert_contains "$ROOT_DIR/clack/app/src/update.clack" 'const CHECK_USER_AGENT: &str = "ultravox-update-check";'
+assert_contains "$ROOT_DIR/clack/app/src/update.clack" 'pub const NO_UPDATE_CHECK_ENV: &str = "ULTRAVOX_NO_UPDATE_CHECK";'
+assert_contains "$ROOT_DIR/clack/app/src/update.clack" 'fn checks_default_on_and_auto_install_defaults_off()'
+assert_contains "$ROOT_DIR/clack/app/src/commands.clack" 'update::gated_check('
 assert_contains "$ROOT_DIR/apps/desktop/src/pages/SettingsPage.tsx" 'Check for updates automatically'
 assert_contains "$ROOT_DIR/apps/desktop/src/pages/SettingsPage.tsx" 'Install updates automatically'
 assert_contains "$ROOT_DIR/apps/desktop/src/pages/SettingsPage.tsx" 'Check Now'
@@ -141,28 +136,47 @@ assert_contains "$ROOT_DIR/apps/desktop/src/components/UpdateNotice.tsx" 'Skip T
 assert_contains "$ROOT_DIR/apps/desktop/src/components/UpdateNotice.tsx" 'Automatically download and install updates in the future'
 for command in get_update_preferences set_update_preferences check_for_update get_update_check_status \
   claim_update_notice skip_update_version install_update; do
-  grep -Eq "^ *${command},$" "$ROOT_DIR/apps/desktop/src-tauri/src/lib.rs" || {
+  grep -Eq "^ *\"${command}\" => " "$ROOT_DIR/clack/app/src/dispatch.clack" || {
     echo "update command not registered: $command" >&2; exit 1;
   }
 done
+# There is no Rust and no Tauri in UltraVox: no source, no build files, no packages of the page. verify-app.sh looks into the app.
+tracked="$(git -C "$ROOT_DIR" ls-files 2>/dev/null || true)"
+[[ -n "$tracked" ]] || tracked="$(cd "$ROOT_DIR" && find . \( -name node_modules -o -name .build \) -prune -o -type f -print)"
+if grep -E '\.rs$|(^|/)([Cc]argo\.(toml|lock)|\.cargo/.*|rust-toolchain(\.toml)?|rustfmt\.toml|clippy\.toml|build\.rs|tauri\.[a-z.]*conf\.json5?|Tauri\.toml|src-tauri/.*)$' <<<"$tracked"; then
+  echo "release contract: Rust or Tauri files are back" >&2
+  exit 1
+fi
+for file in package.json apps/desktop/package.json pnpm-lock.yaml apps/desktop/index.html; do
+  if grep -Eiq '@tauri-apps/|__TAURI' "$ROOT_DIR/$file"; then
+    echo "release contract: Tauri is back in $file" >&2
+    exit 1
+  fi
+done
+if grep -REl '@tauri-apps/|__TAURI' "$ROOT_DIR/apps/desktop/src"; then
+  echo "release contract: Tauri is back in the page" >&2
+  exit 1
+fi
+assert_contains "$VERIFY_APP" 'Rust or Tauri is in the app'
+assert_not_contains "$ROOT_DIR/.gitmodules" 'autocorrect'
 # The public export must carry the privacy and update-contract work.
-for carried in docs/updates.md PRIVACY.md CHANGELOG.md crates/ultravox-core/src/private_fs.rs; do
+for carried in docs/updates.md PRIVACY.md CHANGELOG.md clack/core/src/private_fs.clack; do
   if grep -Fxq -- "$carried" "$EXPORT_MANIFEST"; then
     echo "release contract: $carried must not be excluded from the open-source export" >&2
     exit 1
   fi
 done
 assert_contains "$EXPORT_OSS" 'update-contract: v1'
-assert_contains "$ROOT_DIR/apps/desktop/src-tauri/src/update.rs" '/releases?per_page=100'
-assert_contains "$ROOT_DIR/apps/desktop/src-tauri/src/update.rs" '/releases/download/{tag}'
-assert_not_contains "$ROOT_DIR/apps/desktop/src-tauri/src/update.rs" '/releases/latest/download'
-assert_not_contains "$ROOT_DIR/apps/desktop/src-tauri/src/update.rs" 'format!("{feed}/releases/latest")'
+assert_contains "$ROOT_DIR/clack/app/src/update.clack" '/releases?per_page=100'
+assert_contains "$ROOT_DIR/clack/app/src/update.clack" '/releases/download/{tag}'
+assert_not_contains "$ROOT_DIR/clack/app/src/update.clack" '/releases/latest/download'
+assert_not_contains "$ROOT_DIR/clack/app/src/update.clack" 'format!("{feed}/releases/latest")'
 assert_contains "$PACKAGE_ALL" 'Scripts/package-release.sh'
 assert_not_contains "$PACKAGE_ALL" 'ultravox-''light'
 assert_contains "$EXPORT_OSS" 'open-source-exclude.txt'
-assert_contains "$ROOT_DIR/apps/desktop/src-tauri/src/update.rs" '.UltraVox.previous'
-assert_contains "$ROOT_DIR/apps/desktop/src-tauri/src/update.rs" 'Update designated requirement does not match UltraVox'
-assert_contains "$ROOT_DIR/apps/desktop/src-tauri/src/update.rs" "verify the update's notarization"
+assert_contains "$ROOT_DIR/clack/app/src/update.clack" '.UltraVox.previous'
+assert_contains "$ROOT_DIR/clack/app/src/update.clack" 'Update designated requirement does not match UltraVox'
+assert_contains "$ROOT_DIR/clack/app/src/update.clack" "verify the update's notarization"
 
 # The public metadata must retain one product identity and release version.
 node - <<'NODE' "$ROOT_DIR"
@@ -171,32 +185,20 @@ const path = require('node:path');
 const root = process.argv[2];
 const packageJson = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
 const desktopJson = JSON.parse(fs.readFileSync(path.join(root, 'apps/desktop/package.json'), 'utf8'));
-const tauri = JSON.parse(fs.readFileSync(path.join(root, 'apps/desktop/src-tauri/tauri.conf.json'), 'utf8'));
-const tauriDev = JSON.parse(fs.readFileSync(path.join(root, 'apps/desktop/src-tauri/tauri.dev.conf.json'), 'utf8'));
-const cargo = fs.readFileSync(path.join(root, 'apps/desktop/src-tauri/Cargo.toml'), 'utf8');
-const cargoVersion = cargo.match(/^version = "([^"]+)"$/m)?.[1];
+const bezel = fs.readFileSync(path.join(root, 'clack/app/bezel.toml'), 'utf8');
 if (packageJson.scripts['release:publish']) throw new Error('private publisher exposed');
-if (!packageJson.scripts['test:all'].startsWith('pnpm --filter ultravox-desktop build && cargo test')) throw new Error('assets must build before Rust tests');
-const bridge = fs.readFileSync(path.join(root, 'crates/ultravox-macos-bridge/build.rs'), 'utf8');
-if (!bridge.includes('env::var("NUM_JOBS")') || !bridge.includes('.arg("-j")\n        .arg(&jobs)')) throw new Error('Swift must inherit Cargo job bound');
+if (!packageJson.scripts['test:all'].startsWith('pnpm --filter ultravox-desktop build && pnpm app:test')) throw new Error('the page must build before the backend tests');
 const version = packageJson.version;
 if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error(`invalid release version ${version}`);
-if (desktopJson.version !== version || tauri.version !== version || cargoVersion !== version) {
-  throw new Error(`version metadata drift: root=${version} desktop=${desktopJson.version} tauri=${tauri.version} cargo=${cargoVersion}`);
+if (desktopJson.version !== version) throw new Error(`version drift: apps/desktop/package.json=${desktopJson.version}`);
+for (const file of ['clack/app/bezel.toml', 'clack/app/clack.toml', 'clack/control/clack.toml', 'clack/core/clack.toml', 'clack/bridge/clack.toml']) {
+  const v = fs.readFileSync(path.join(root, file), 'utf8').match(/^version = "([^"]+)"$/m)?.[1];
+  if (v !== version) throw new Error(`version drift: ${file}=${v}`);
 }
-for (const crate of ['crates/ultravox-core/Cargo.toml', 'crates/ultravox-macos-bridge/Cargo.toml']) {
-  const v = fs.readFileSync(path.join(root, crate), 'utf8').match(/^version = "([^"]+)"$/m)?.[1];
-  if (v !== version) throw new Error(`workspace version drift: ${crate}=${v}`);
-}
-const lock = fs.readFileSync(path.join(root, 'Cargo.lock'), 'utf8');
-for (const crate of ['ultravox', 'ultravox-core', 'ultravox-macos-bridge']) {
-  if (!lock.includes(`name = "${crate}"\nversion = "${version}"`)) throw new Error(`lock version drift: ${crate}`);
-}
-if (tauri.productName !== 'UltraVox' || tauri.identifier !== 'com.paretocybernetics.ultravox') throw new Error('Tauri identity drift');
-if (!tauri.bundle?.copyright?.includes('Pareto Cybernetics')) throw new Error('public product branding must use Pareto Cybernetics');
-if (tauriDev.identifier !== 'com.paretocybernetics.ultravox.dev') throw new Error('Tauri development identity must stay isolated from production TCC grants');
-if (!packageJson.scripts['desktop:dev'].includes('tauri:dev') || !desktopJson.scripts['tauri:dev'].includes('tauri.dev.conf.json')) {
-  throw new Error('development scripts must use the isolated Tauri identity');
+if (!/^name = "UltraVox"$/m.test(bezel) || !/^identifier = "com\.paretocybernetics\.ultravox"$/m.test(bezel)) throw new Error('app identity drift');
+if (!/^copyright = ".*Pareto Cybernetics"$/m.test(bezel)) throw new Error('public product branding must use Pareto Cybernetics');
+if (!packageJson.scripts['app:dev'].includes('--identifier com.paretocybernetics.ultravox.dev')) {
+  throw new Error('development builds must use an identity of their own, apart from production permissions');
 }
 NODE
 

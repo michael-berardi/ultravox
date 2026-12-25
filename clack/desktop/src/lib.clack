@@ -1,0 +1,404 @@
+//! What UltraTerm's code calls the desktop by, on Bezel. The names and their
+//! meaning are those of Tauri, so a module ports with `tauri::` written as
+//! `desktop::`. Only what the code uses is here.
+pub mod async_runtime;
+pub mod clipboard;
+pub mod dialog;
+pub mod ipc;
+pub mod menu;
+pub mod opener;
+pub mod single_instance;
+pub mod window;
+
+use serde::Serialize;
+use std::path::PathBuf;
+use serde_json::{json, Value};
+pub use window::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Theme, UserAttentionType, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+
+extern "C" {
+    #[axiom]
+    fn desktop_emit(name: &str, json: &str) -> i64;
+    #[axiom]
+    fn desktop_emit_to(label: &str, name: &str, json: &str) -> i64;
+    #[axiom]
+    fn desktop_info() -> String;
+    #[axiom]
+    fn desktop_identifier() -> String;
+    #[axiom]
+    fn desktop_tray(json: &str) -> i64;
+    #[axiom]
+    fn desktop_listen();
+    #[axiom]
+    fn desktop_mode() -> i64;
+    #[axiom]
+    fn desktop_quit(code: i64);
+    #[axiom]
+    fn desktop_resources() -> String;
+    #[axiom]
+    fn desktop_kept(slot: i64) -> bool;
+    #[axiom]
+    fn desktop_put_0(hooks: &mut Vec<Hooks>);
+    #[axiom]
+    fn desktop_get_0() -> &'static Hooks;
+}
+
+/// Every call here fails with a text. In the package itself this name would be the Error of std, so it writes String.
+pub type Error = String;
+/// In Tauri a trait has these methods. Here they belong to the types, and the names are only there to be imported.
+pub struct Emitter;
+pub struct Manager;
+
+/// True without a window on screen: `--headless` and the mirror.
+pub fn headless() -> bool {
+    unsafe {
+        desktop_mode() != 0
+    }
+}
+/// The bundle id of the running app; empty for a program that is not in one.
+pub fn identifier() -> String {
+    unsafe {
+        desktop_identifier()
+    }
+}
+/// True in Bezel's mirror, the hidden copy of the app that may change nothing.
+pub fn mirror() -> bool {
+    unsafe {
+        desktop_mode() == 2
+    }
+}
+
+// ---- State ----
+
+/// A type that `manage` keeps and `state` finds. The app says which, one slot of c/desktop.c each (app/src/states.clack).
+pub trait Managed: Sized {
+    fn slot() -> i64;
+    fn put(value: &mut Vec<Self>);
+    fn get() -> &'static Self;
+}
+pub fn kept(slot: i64) -> bool {
+    unsafe {
+        desktop_kept(slot)
+    }
+}
+
+pub struct State<'r, T> {
+    value: &'static T,
+}
+impl<'r, T> std::ops::Deref for State<'r, T> {
+    type Target = T;
+    pub fn deref(&self) -> &T {
+        self.value
+    }
+}
+impl<'r, T> State<'r, T> {
+    pub fn inner(&self) -> &'static T {
+        self.value
+    }
+}
+
+// ---- The app ----
+
+#[derive(Clone, Debug)]
+pub struct AppHandle {
+    seal: bool,
+}
+
+pub struct PackageInfo {
+    pub name: String,
+    pub version: String,
+}
+
+pub struct PathResolver {
+    seal: bool,
+}
+impl PathResolver {
+    /// The bundle's Resources folder. Without a bundle, the folder of the program.
+    pub fn resource_dir(&self) -> Result<PathBuf, String> {
+        let dir = unsafe {
+            desktop_resources()
+        };
+        if dir == "" {
+            return Err("the app has no resource folder".to_string());
+        }
+        Ok(PathBuf::from(dir))
+    }
+    pub fn home_dir(&self) -> Result<PathBuf, String> {
+        match std::env::var_os("HOME") {
+            Some(home) => Ok(PathBuf::from(home)),
+            None => Err("the home folder is not known".to_string()),
+        }
+    }
+    /// Tauri's folder of this app for data, by its bundle id. Without a bundle there is none.
+    pub fn app_data_dir(&self) -> Result<PathBuf, String> { self.own("Library/Application Support") }
+    pub fn app_cache_dir(&self) -> Result<PathBuf, String> { self.own("Library/Caches") }
+    fn own(&self, below: &str) -> Result<PathBuf, String> {
+        let id = identifier();
+        if id == "" {
+            return Err("the program is in no app, so it has no folder of its own".to_string());
+        }
+        Ok(self.home_dir()?.join(below).join(id))
+    }
+}
+
+/// What the app was built with.
+pub struct Config {
+    pub identifier: String,
+}
+
+fn payload<S: Serialize>(value: S) -> Result<String, String> {
+    match serde_json::to_value(value) {
+        Ok(json) => Ok(json.to_string()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// The app, from anywhere and from any thread.
+pub fn handle() -> AppHandle {
+    AppHandle {
+        seal: true
+    }
+}
+
+impl AppHandle {
+    /// Sends an event to every window.
+    pub fn emit<S: Serialize>(&self, event: &str, value: S) -> Result<(), String> {
+        let json = payload(value)?;
+        if unsafe { desktop_emit(event, &json) } != 0 {
+            return Err(format!("could not send the event {}", event));
+        }
+        Ok(())
+    }
+    /// Sends an event to one window. As in Tauri, one that is not open is no error.
+    pub fn emit_to<S: Serialize>(&self, label: &str, event: &str, value: S) -> Result<(), String> {
+        let json = payload(value)?;
+        unsafe {
+            desktop_emit_to(label, event, &json)
+        };
+        Ok(())
+    }
+    /// Keeps a value for `state`. False if there already is one of this type.
+    pub fn manage<T: Managed>(&self, value: T) -> bool {
+        if kept(T::slot()) {
+            return false;
+        }
+        let mut one: Vec<T> = Vec::new();
+        one.push(value);
+        T::put(&mut one);
+        true
+    }
+    pub fn try_state<T: Managed>(&self) -> Option<State<'static, T>> {
+        if !kept(T::slot()) {
+            return None;
+        }
+        Some(State {
+            value: T::get()
+        })
+    }
+    pub fn state<T: Managed>(&self) -> State<'static, T> {
+        if !kept(T::slot()) {
+            panic!("state() called before manage() for this type");
+        }
+        State {
+            value: T::get()
+        }
+    }
+    pub fn get_webview_window(&self, label: &str) -> Option<WebviewWindow> {
+        window::find(label)
+    }
+    pub fn config(&self) -> Config {
+        Config {
+            identifier: identifier()
+        }
+    }
+    pub fn path(&self) -> PathResolver {
+        PathResolver {
+            seal: true
+        }
+    }
+    /// The item in the menu bar, in Bezel's words (docs/desktop.md there). Its choices come as `menu` events.
+    pub fn set_tray(&self, item: Value) -> Result<(), String> {
+        if unsafe { desktop_tray(&item.to_string()) } != 0 {
+            return Err("the menu bar item could not be made".to_string());
+        }
+        Ok(())
+    }
+    pub fn clipboard(&self) -> clipboard::Clipboard {
+        clipboard::Clipboard {
+            seal: true
+        }
+    }
+    pub fn dialog(&self) -> dialog::Dialog {
+        dialog::Dialog {
+            seal: true
+        }
+    }
+    pub fn package_info(&self) -> PackageInfo {
+        let text = unsafe {
+            desktop_info()
+        };
+        let info: Value = match serde_json::from_str(&text) {
+            Ok(value) => value,
+            Err(_) => Value::Null,
+        };
+        PackageInfo {
+            name: info["name"].as_str().unwrap_or("").to_string(),
+            version: info["version"].as_str().unwrap_or("").to_string(),
+        }
+    }
+    pub fn exit(&self, code: i32) {
+        unsafe {
+            desktop_quit(code as i64)
+        };
+    }
+}
+
+/// What `setup` gets.
+pub struct App {
+    handle: AppHandle,
+}
+impl App {
+    pub fn handle(&self) -> &AppHandle {
+        &self.handle
+    }
+}
+impl std::ops::Deref for App {
+    type Target = AppHandle;
+    pub fn deref(&self) -> &AppHandle {
+        &self.handle
+    }
+}
+
+// ---- Start and end ----
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RunEvent {
+    Exit,
+}
+
+pub struct Hooks {
+    menu: Vec<Box<dyn Fn(&AppHandle, menu::MenuEvent)>>,
+    instance: Vec<Box<dyn Fn(&AppHandle, Vec<String>, String)>>,
+    run: Vec<Box<dyn Fn(&AppHandle, RunEvent)>>,
+}
+
+impl Hooks {
+    fn chosen(&self, app: &AppHandle, id: String) {
+        for hook in self.menu.iter() {
+            hook(app, menu::MenuEvent::new(id.clone()));
+        }
+    }
+    fn again(&self, app: &AppHandle, args: Vec<String>, cwd: String) {
+        for hook in self.instance.iter() {
+            hook(app, args.clone(), cwd.clone());
+        }
+    }
+    fn ends(&self, app: &AppHandle) {
+        for hook in self.run.iter() {
+            hook(app, RunEvent::Exit);
+        }
+    }
+}
+
+/// As Tauri's, with one difference: Bezel owns `main` and the window, and calls the app before it opens. So `run` does the
+/// menu and the setup, keeps the rest for later and returns 0, or 1 to stop the launch.
+pub struct Builder {
+    bar: Vec<Box<dyn Fn(&AppHandle) -> Result<menu::Menu, String>>>,
+    setup: Vec<Box<dyn Fn(&mut App) -> Result<(), String>>>,
+    hooks: Hooks,
+}
+impl Builder {
+    pub fn default() -> Builder {
+        Builder {
+            bar: Vec::new(), setup: Vec::new(), hooks: Hooks {
+                menu: Vec::new(), instance: Vec::new(), run: Vec::new()
+            }
+        }
+    }
+    pub fn plugin(mut self, plugin: single_instance::Plugin) -> Builder {
+        for hook in plugin.hooks {
+            self.hooks.instance.push(hook);
+        }
+        self
+    }
+    pub fn menu(mut self, f: impl Fn(&AppHandle) -> Result<menu::Menu, String> + 'static) -> Builder {
+        self.bar.push(Box::new(f));
+        self
+    }
+    pub fn on_menu_event(mut self, f: impl Fn(&AppHandle, menu::MenuEvent) + 'static) -> Builder {
+        self.hooks.menu.push(Box::new(f));
+        self
+    }
+    pub fn setup(mut self, f: impl Fn(&mut App) -> Result<(), String> + 'static) -> Builder {
+        self.setup.push(Box::new(f));
+        self
+    }
+    pub fn run(mut self, f: impl Fn(&AppHandle, RunEvent) + 'static) -> i64 {
+        self.hooks.run.push(Box::new(f));
+        let mut app = App {
+            handle: handle()
+        };
+        for bar in self.bar.iter() {
+            if let Err(error) = bar(&app.handle) {
+                eprintln!("[desktop] the menu could not be made: {}", error);
+                return 1;
+            }
+        }
+        for setup in self.setup.iter() {
+            if let Err(error) = setup(&mut app) {
+                eprintln!("[desktop] the app could not start: {}", error);
+                return 1;
+            }
+        }
+        let mut one: Vec<Hooks> = Vec::new();
+        one.push(self.hooks);
+        unsafe {
+            desktop_put_0(&mut one);
+            desktop_listen()
+        };
+        0
+    }
+}
+
+/// For the app's `bezel_clack_window_event` (app/native/shell.cl). 0 lets Bezel go on.
+pub fn window_event(label: String, event: String, json: String) -> i64 {
+    if !kept(0) {
+        return 0;
+    }
+    let hooks = unsafe {
+        desktop_get_0()
+    };
+    let detail: Value = match serde_json::from_str(&json) {
+        Ok(value) => value,
+        Err(_) => json!({}),
+    };
+    let app = handle();
+    if event == "menu" {
+        hooks.chosen(&app, detail["id"].as_str().unwrap_or("").to_string());
+    }
+    if event == "second-instance" {
+        let mut args: Vec<String> = Vec::new();
+        if let Some(list) = detail["args"].as_array() {
+            for arg in list {
+                args.push(arg.as_str().unwrap_or("").to_string());
+            }
+        }
+        hooks.again(&app, args, detail["cwd"].as_str().unwrap_or("").to_string());
+    }
+    0
+}
+
+/// For the app's `bezel_clack_stop`: the process ends.
+pub fn stop() {
+    if !kept(0) {
+        return;
+    }
+    let hooks = unsafe {
+        desktop_get_0()
+    };
+    hooks.ends(&handle());
+}
+
+// ---- Tests: c/desktop.c stands in for Bezel and prints what it is asked ----
+
+#[cfg(test)]
+mod tests;

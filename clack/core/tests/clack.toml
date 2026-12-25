@@ -1,0 +1,11 @@
+[package]
+name = "ultravox_core_tests"
+version = "0.1.0"
+entry = "src/main.clack"
+
+[dependencies]
+ultravox_core = { path = ".." }
+uvnative = { path = "../../../native" }
+hound = { path = "../../compat/hound" }
+uuid = { path = "../../compat/uuid" }
+ring = { path = "../../compat/ring" }

@@ -1,0 +1,34 @@
+//! The integration tests of core. The program itself installs or runs the model:
+//!   ultravox_core_tests install DIR     ultravox_core_tests transcribe DIR FILE
+use std::path::Path;
+use ultravox_core::phonon;
+
+#[cfg(test)]
+mod media_decode;
+#[cfg(test)]
+mod phonon_edges;
+#[cfg(test)]
+mod transcription_input;
+
+async fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    // Outside an app bundle the engine's libraries are in the repository.
+    uvnative::speech_library_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../third_party/phonon2"));
+    let result = match args.get(1).map(|a| a.as_str()) {
+        Some("install") if args.len() == 3 => phonon::install(Path::new(&args[2]).to_path_buf()).await.map(|_| {
+            format!("installed: {}", phonon::is_installed(Path::new(&args[2])))
+        }),
+        Some("transcribe") if args.len() == 4 => phonon::transcribe_file(Path::new(&args[2]), Path::new(&args[3]), None),
+        _ => {
+            eprintln!("ultravox_core_tests install DIR | transcribe DIR FILE");
+            std::process::exit(2);
+        }
+    };
+    match result {
+        Ok(text) => println!("{text}"),
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    }
+}

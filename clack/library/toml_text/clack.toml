@@ -1,0 +1,6 @@
+[package]
+name = "toml_text"
+version = "1.0.0"
+description = "Reads TOML 1.0 text into a Json value and writes a Json object as TOML"
+
+[dependencies]

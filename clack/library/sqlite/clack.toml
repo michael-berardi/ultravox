@@ -1,0 +1,9 @@
+[package]
+name = "sqlite"
+version = "1.0.0"
+description = "SQLite on the system library: open, bound parameters, rows, cached statements, transactions, errors with SQLite codes."
+license = "Apache-2.0"
+
+[build]
+c_sources = ["c/sqlite_shim.c"]
+link_libs = ["sqlite3"]

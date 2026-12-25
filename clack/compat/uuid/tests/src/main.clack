@@ -1,0 +1,73 @@
+// Every expected value was printed by uuid 1.24.0 for the same input.
+use uuid::Uuid;
+
+fn shown(text: &str) -> String {
+    match Uuid::parse_str(text) {
+        Ok(u) => format!("ok {} {} {} {} {:?}", u, u.simple(), u.is_nil(), u.get_version_num(), u.get_version()),
+        Err(e) => format!("err {}", e),
+    }
+}
+
+#[test]
+fn parses_like_the_crate() {
+    assert_eq!(shown("67e55044-10b1-426f-9247-bb680e5fe0c8"), "ok 67e55044-10b1-426f-9247-bb680e5fe0c8 67e5504410b1426f9247bb680e5fe0c8 false 4 Some(Random)".to_string());
+    assert_eq!(shown("67E5504410B1426F9247BB680E5FE0C8"), "ok 67e55044-10b1-426f-9247-bb680e5fe0c8 67e5504410b1426f9247bb680e5fe0c8 false 4 Some(Random)".to_string());
+    assert_eq!(shown("urn:uuid:67e55044-10b1-426f-9247-bb680e5fe0c8"), "ok 67e55044-10b1-426f-9247-bb680e5fe0c8 67e5504410b1426f9247bb680e5fe0c8 false 4 Some(Random)".to_string());
+    assert_eq!(shown("{67e55044-10b1-426f-9247-bb680e5fe0c8}"), "ok 67e55044-10b1-426f-9247-bb680e5fe0c8 67e5504410b1426f9247bb680e5fe0c8 false 4 Some(Random)".to_string());
+    assert_eq!(shown("00000000-0000-0000-0000-000000000000"), "ok 00000000-0000-0000-0000-000000000000 00000000000000000000000000000000 true 0 Some(Nil)".to_string());
+    assert_eq!(shown("ffffffff-ffff-ffff-ffff-ffffffffffff"), "ok ffffffff-ffff-ffff-ffff-ffffffffffff ffffffffffffffffffffffffffffffff false 15 Some(Max)".to_string());
+    assert_eq!(shown("00000000-0000-0000-0000-000000000001"), "ok 00000000-0000-0000-0000-000000000001 00000000000000000000000000000001 false 0 None".to_string());
+    assert_eq!(shown("f47ac10b-58cc-1372-a567-0e02b2c3d479"), "ok f47ac10b-58cc-1372-a567-0e02b2c3d479 f47ac10b58cc1372a5670e02b2c3d479 false 1 Some(Mac)".to_string());
+    assert_eq!(shown("f47ac10b-58cc-7372-a567-0e02b2c3d479"), "ok f47ac10b-58cc-7372-a567-0e02b2c3d479 f47ac10b58cc7372a5670e02b2c3d479 false 7 Some(SortRand)".to_string());
+    assert_eq!(shown("f47ac10b-58cc-9372-a567-0e02b2c3d479"), "ok f47ac10b-58cc-9372-a567-0e02b2c3d479 f47ac10b58cc9372a5670e02b2c3d479 false 9 None".to_string());
+    assert_eq!(shown(""), "err invalid length: found 0".to_string());
+    assert_eq!(shown("nope"), "err invalid character: found `n` at 0".to_string());
+    assert_eq!(shown("67e55044-10b1-426f-9247-bb680e5fe0c"), "err invalid group length in group 4: expected 12, found 11".to_string());
+    assert_eq!(shown("67e55044-10b1-426f-9247-bb680e5fe0c88"), "err invalid group length in group 4: expected 12, found 13".to_string());
+    assert_eq!(shown("67e5504410b1-426f-9247-bb680e5fe0c8"), "err invalid group count: expected 5, found 4".to_string());
+    assert_eq!(shown("g7e55044-10b1-426f-9247-bb680e5fe0c8"), "err invalid character: found `g` at 0".to_string());
+    assert_eq!(shown("{67e5504410b1426f9247bb680e5fe0c8}"), "err invalid group count: expected 5, found 1".to_string());
+    assert_eq!(shown("URN:UUID:67e55044-10b1-426f-9247-bb680e5fe0c8"), "err invalid character: found `U` at 0".to_string());
+    assert_eq!(shown(" 67e55044-10b1-426f-9247-bb680e5fe0c8"), "err invalid character: found ` ` at 0".to_string());
+    assert_eq!(shown("{67e55044-10b1-426f-9247-bb680e5fe0c8"), "err invalid character: found `{` at 0".to_string());
+    assert_eq!(shown("urn:uuid:67e5504410b1426f9247bb680e5fe0c8"), "err invalid group count: expected 5, found 1".to_string());
+}
+
+#[test]
+fn random_ones() {
+    let a = Uuid::new_v4();
+    let b = uuid::Uuid::new_v4();
+    assert!(a != b);
+    assert_eq!(a.get_version(), Some(uuid::Version::Random));
+    assert_eq!(a.to_string().len(), 36);
+    assert_eq!(a.simple().to_string().len(), 32);
+    assert_eq!(&a.simple().to_string()[..8], &a.to_string()[..8]);
+    let c = a.to_string().as_bytes()[19];
+    assert!(c == b'8' || c == b'9' || c == b'a' || c == b'b');
+    let text = format!("agent-{}", Uuid::new_v4().simple());
+    assert_eq!(text.len(), 38);
+    let back = a.to_string();
+    assert!(Uuid::parse_str(&back).is_ok_and(|id| !id.is_nil() && id.to_string() == back));
+    assert!(Uuid::parse_str("x").is_err());
+    let canonical = |text: &str| Uuid::parse_str(text).ok().map(|parsed| !parsed.is_nil() && parsed.hyphenated().to_string() == text);
+    assert_eq!(canonical(&back), Some(true));
+    assert_eq!(canonical(&back.to_uppercase()), Some(back.to_uppercase() == back));
+    assert_eq!(canonical("not one"), None);
+    assert_eq!(format!("{:?} {}", a, a.hyphenated()), format!("{back} {back}"));
+    let name: Result<Uuid, Box<dyn std::error::Error>> = Uuid::parse_str("").map_err(|e| e.into());
+    assert_eq!(name.unwrap_err().to_string(), "invalid length: found 0");
+    assert_eq!(shown("6é"), "err invalid character: found `é` at 1");
+    assert!(Uuid::parse_str(&back).map_err(|_| "receiptId must be UUID".to_string()).is_ok());
+}
+
+#[test]
+fn is_a_key_in_another_package() {
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    let mut seen = std::collections::HashMap::new();
+    seen.insert(a, 1);
+    seen.insert(b, 2);
+    seen.insert(a, 3);
+    assert_eq!((seen.len(), seen.get(&a), seen.get(&b)), (2, Some(&3), Some(&2)));
+}
+
+fn main() {}

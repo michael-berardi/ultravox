@@ -1,0 +1,142 @@
+//! `Error` with the kinds and words of reqwest. Of the address it only shows scheme, host and port, because the path and the
+//! query can hold a secret (`https://api.telegram.org/bot<token>/..`). `url()` still has all of it.
+use crate::url::Url;
+use crate::StatusCode;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind { Builder, Request, Redirect, Status, Body, Decode }
+
+/// One link of `source()`. Clack has no `dyn Error` with a `source`, so every link has this type.
+pub struct Cause {
+    words: String,
+    io: Option<std::io::Error>,
+    next: Option<Box<Cause>>,
+}
+
+pub trait FromCause {
+    pub fn from_cause(cause: &Cause) -> Option<&Self>;
+}
+impl FromCause for std::io::Error {
+    pub fn from_cause(cause: &Cause) -> Option<&std::io::Error> { cause.io.as_ref() }
+}
+
+impl Cause {
+    pub(crate) fn new(words: &str) -> Cause { Cause { words: words.to_string(), io: None, next: None } }
+    pub(crate) fn of_io(error: std::io::Error) -> Cause { Cause { words: error.to_string(), io: Some(error), next: None } }
+    pub(crate) fn over(words: &str, next: Cause) -> Cause { Cause { words: words.to_string(), io: None, next: Some(Box::new(next)) } }
+
+    pub fn source(&self) -> Option<&Cause> {
+        match &self.next {
+            Some(next) => Some(next.as_ref()),
+            None => None,
+        }
+    }
+
+    pub fn downcast_ref<T: FromCause>(&self) -> Option<&T> { T::from_cause(self) }
+}
+
+impl std::fmt::Display for Cause {
+    pub fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.words) }
+}
+impl std::fmt::Debug for Cause {
+    pub fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.source() {
+            Some(next) => write!(f, "{}: {:?}", self.words, next),
+            None => write!(f, "{}", self.words),
+        }
+    }
+}
+
+pub struct Error {
+    kind: Kind,
+    url: Option<Url>,
+    status: Option<StatusCode>,
+    timeout: bool,
+    connect: bool,
+    cause: Option<Cause>,
+}
+
+pub(crate) fn fault(kind: Kind, cause: Cause) -> Error { Error { kind: kind, url: None, status: None, timeout: false, connect: false, cause: Some(cause) } }
+
+pub(crate) fn timed_out(kind: Kind, connect: bool) -> Error {
+    let mut cause = Cause::new("operation timed out");
+    if connect {
+        cause = Cause::over("client error (Connect)", cause);
+    }
+    Error { kind: kind, url: None, status: None, timeout: true, connect: connect, cause: Some(cause) }
+}
+
+pub(crate) fn connecting(cause: Cause) -> Error {
+    Error { kind: Kind::Request, url: None, status: None, timeout: false, connect: true, cause: Some(Cause::over("client error (Connect)", cause)) }
+}
+
+pub(crate) fn of_status(status: StatusCode, url: Url) -> Error { Error { kind: Kind::Status, url: Some(url), status: Some(status), timeout: false, connect: false, cause: None } }
+
+impl Error {
+    pub fn is_builder(&self) -> bool { self.kind == Kind::Builder }
+    pub fn is_redirect(&self) -> bool { self.kind == Kind::Redirect }
+    pub fn is_status(&self) -> bool { self.kind == Kind::Status }
+    pub fn is_timeout(&self) -> bool { self.timeout }
+    pub fn is_request(&self) -> bool { self.kind == Kind::Request }
+    /// No connection: the name, the route, the server's port or its certificate.
+    pub fn is_connect(&self) -> bool { self.connect }
+    pub fn is_body(&self) -> bool { self.kind == Kind::Body }
+    pub fn is_decode(&self) -> bool { self.kind == Kind::Decode }
+    pub fn status(&self) -> Option<StatusCode> { self.status }
+    pub fn url(&self) -> Option<&Url> { self.url.as_ref() }
+
+    pub fn with_url(self, url: Url) -> Error {
+        let mut e = self;
+        e.url = Some(url);
+        e
+    }
+
+    pub fn without_url(self) -> Error {
+        let mut e = self;
+        e.url = None;
+        e
+    }
+
+    pub fn source(&self) -> Option<&Cause> { self.cause.as_ref() }
+}
+
+fn place(url: &Url) -> String {
+    let port = match url.port() {
+        Some(port) => format!(":{}", port),
+        None => String::new(),
+    };
+    format!("{}://{}{}", url.scheme(), url.host_str().unwrap_or(""), port)
+}
+
+impl std::fmt::Display for Error {
+    pub fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let words = match self.kind {
+            Kind::Builder => "builder error".to_string(),
+            Kind::Request => "error sending request".to_string(),
+            Kind::Redirect => "error following redirect".to_string(),
+            Kind::Body => "request or response body error".to_string(),
+            Kind::Decode => "error decoding response body".to_string(),
+            Kind::Status => match self.status {
+                Some(code) => format!("HTTP status {} error ({})", if code.is_client_error() { "client" } else { "server" }, code),
+                None => String::new(),
+            },
+        };
+        match &self.url {
+            Some(url) => write!(f, "{} for url ({})", words, place(url)),
+            None => write!(f, "{}", words),
+        }
+    }
+}
+
+impl std::fmt::Debug for Error {
+    pub fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let place = match &self.url {
+            Some(url) => format!(", url: {:?}", place(url)),
+            None => String::new(),
+        };
+        match &self.cause {
+            Some(cause) => write!(f, "reqwest::Error {{ kind: {:?}{}, source: {:?} }}", self.kind, place, cause),
+            None => write!(f, "reqwest::Error {{ kind: {:?}{} }}", self.kind, place),
+        }
+    }
+}

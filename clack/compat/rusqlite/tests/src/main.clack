@@ -1,0 +1,202 @@
+// Every expected text is what rusqlite 0.40.1 printed for the same calls on macOS's SQLite.
+use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension, Row, TransactionBehavior};
+use rusqlite::Error;
+use rusqlite::types::Value;
+
+fn db() -> Connection {
+    let c = Connection::open_in_memory().unwrap();
+    c.execute_batch("CREATE TABLE t (i INTEGER PRIMARY KEY, s TEXT, f REAL, b BLOB, n INTEGER)").unwrap();
+    let blob: Vec<u8> = vec![1, 2];
+    let none: Option<i64> = None;
+    assert_eq!(c.execute("INSERT INTO t (s,f,b,n) VALUES (?1,?2,?3,?4)", params!["a", 1.5, blob, none]).unwrap(), 1);
+    assert_eq!(c.execute("INSERT INTO t (s,f,n) VALUES (?1,?2,?3)", params!["héllo", 2_i64, 5_i64]).unwrap(), 1);
+    assert_eq!(c.last_insert_rowid(), 2);
+    c
+}
+
+fn shown<T>(r: Result<T, Error>) -> String {
+    match r { Ok(_) => "ok".to_string(), Err(e) => format!("{} | {:?}", e, e) }
+}
+
+fn count(c: &Connection) -> i64 {
+    c.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn rows_by_index_and_name() {
+    let c = db();
+    let got = c.query_row("SELECT i,s,f,b,n FROM t WHERE i=1", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?, r.get::<_, Vec<u8>>(3)?, r.get::<_, Option<i64>>(4)?, r.get::<_, Value>(2)?))).unwrap();
+    assert_eq!(format!("{:?}", got), "(1, \"a\", 1.5, [1, 2], None, Real(1.5))");
+    let id = 2_i64;
+    let named = c.query_row("SELECT s,n,i FROM t WHERE i=?1", [id], |r| Ok((r.get::<_, String>("s")?, r.get::<_, i64>("N")?, r.get::<_, bool>("n")?, r.get::<_, f64>("i")?))).unwrap();
+    assert_eq!(format!("{:?}", named), "(\"héllo\", 5, true, 2.0)");
+}
+
+#[test]
+fn every_way_of_giving_parameters() {
+    let c = db();
+    let name = "héllo".to_string();
+    let by: &str = name.as_str();
+    let sql = "SELECT i FROM t WHERE s = ?1";
+    let a: i64 = c.query_row(sql, [by], |r| r.get(0)).unwrap();
+    let b: i64 = c.query_row(sql, [&name], |r| r.get(0)).unwrap();
+    let d: i64 = c.query_row(sql, [name.as_str()], |r| r.get(0)).unwrap();
+    let e: i64 = c.query_row(sql, params![name], |r| r.get(0)).unwrap();
+    let f: i64 = c.query_row(sql, [name.clone()], |r| r.get(0)).unwrap();
+    let g: i64 = c.query_row("SELECT i FROM t WHERE i = ?1", [2_i64], |r| r.get(0)).unwrap();
+    let h: Option<f64> = None;
+    let none: i64 = c.query_row("SELECT COUNT(*) FROM t WHERE ?1 IS NULL", [h], |r| r.get(0)).unwrap();
+    assert_eq!(a + b + d + e + f + g, 12);
+    assert_eq!(none, 2);
+    assert_eq!(count(&c), 2);
+}
+
+#[test]
+fn errors_read_as_rusqlite_writes_them() {
+    let c = db();
+    assert_eq!(shown(c.query_row("SELECT i FROM t WHERE i=99", [], |r| r.get::<_, i64>(0))), "Query returned no rows | QueryReturnedNoRows");
+    assert!(c.query_row("SELECT i FROM t WHERE i=99", [], |r| r.get::<_, i64>(0)).optional().unwrap().is_none());
+    assert_eq!(shown(c.query_row("SELECT s FROM t WHERE i=1", [], |r| r.get::<_, i64>(0))), "Invalid column type Text at index: 0, name: s | InvalidColumnType(0, \"s\", Text)");
+    assert_eq!(shown(c.query_row("SELECT f FROM t WHERE i=1", [], |r| r.get::<_, i64>(0))), "Invalid column type Real at index: 0, name: f | InvalidColumnType(0, \"f\", Real)");
+    assert_eq!(shown(c.query_row("SELECT n FROM t WHERE i=1", [], |r| r.get::<_, i64>(0))), "Invalid column type Null at index: 0, name: n | InvalidColumnType(0, \"n\", Null)");
+    assert_eq!(shown(c.query_row("SELECT i FROM t WHERE i=1", [], |r| r.get::<_, String>(0))), "Invalid column type Integer at index: 0, name: i | InvalidColumnType(0, \"i\", Integer)");
+    assert_eq!(shown(c.query_row("SELECT 5000000000", [], |r| r.get::<_, i32>(0))), "Integer 5000000000 out of range at index 0 | IntegralValueOutOfRange(0, 5000000000)");
+    assert_eq!(shown(c.query_row("SELECT -1", [], |r| r.get::<_, u32>(0))), "Integer -1 out of range at index 0 | IntegralValueOutOfRange(0, -1)");
+    assert_eq!(shown(c.query_row("SELECT 1", [], |r| r.get::<_, i64>(3))), "Invalid column index: 3 | InvalidColumnIndex(3)");
+    assert_eq!(shown(c.query_row("SELECT 1 AS a", [], |r| r.get::<_, i64>("zz"))), "Invalid column name: zz | InvalidColumnName(\"zz\")");
+}
+
+#[test]
+fn sqlite_errors() {
+    let c = db();
+    let syntax = "near \"SELEC\": syntax error | SqliteFailure(Error { code: Unknown, extended_code: 1 }, Some(\"near \\\"SELEC\\\": syntax error\"))";
+    assert_eq!(shown(c.execute_batch("SELEC 1")), syntax);
+    assert_eq!(shown(c.prepare("SELEC 1")), syntax);
+    assert_eq!(shown(c.execute("DELETE FROM nope", [])), "no such table: nope | SqliteFailure(Error { code: Unknown, extended_code: 1 }, Some(\"no such table: nope\"))");
+    assert_eq!(shown(c.execute("INSERT INTO t (i) VALUES (1)", [])), "UNIQUE constraint failed: t.i | SqliteFailure(Error { code: ConstraintViolation, extended_code: 1555 }, Some(\"UNIQUE constraint failed: t.i\"))");
+    assert_eq!(shown(c.execute("INSERT INTO t (s) VALUES (?1)", [])), "Wrong number of parameters passed to query. Got 0, needed 1 | InvalidParameterCount(0, 1)");
+    assert_eq!(shown(c.execute("DELETE FROM t WHERE i=99", [1_i64])), "Wrong number of parameters passed to query. Got 1, needed 0 | InvalidParameterCount(1, 0)");
+    assert_eq!(shown(c.execute("SELECT 1", [])), "Execute returned results - did you mean to call query? | ExecuteReturnedResults");
+    assert_eq!(shown(c.execute("SELECT 1; SELECT 2", [])), "Multiple statements provided | MultipleStatement");
+    match c.execute_batch("ALTER TABLE t ADD COLUMN s TEXT;") {
+        Err(Error::SqliteFailure(_, Some(message))) if message.contains("duplicate column name") => {}
+        _ => panic!("no duplicate column"),
+    }
+}
+
+#[test]
+fn errors_made_by_hand() {
+    let readonly: Result<(), Error> = Err(Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY), None));
+    assert_eq!(shown(readonly), "Error code 8: attempt to write a readonly database | SqliteFailure(Error { code: ReadOnly, extended_code: 8 }, None)");
+    let busy: Result<(), Error> = Err(Error::SqliteFailure(rusqlite::ffi::Error::new(5), Some("x".to_string())));
+    match busy {
+        Err(Error::SqliteFailure(failure, _)) if matches!(failure.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {}
+        _ => panic!("not busy"),
+    }
+    assert_eq!(format!("{}", Error::InvalidColumnName("UltraBot link".to_string())), "Invalid column name: UltraBot link");
+}
+
+#[test]
+fn open_flags_and_paths() {
+    let c = db();
+    assert_eq!(c.path(), Some(""));
+    let failed = Connection::open_with_flags("/nonexistent/x.db", OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX);
+    assert_eq!(shown(failed), "unable to open database file: /nonexistent/x.db | SqliteFailure(Error { code: CannotOpen, extended_code: 14 }, Some(\"unable to open database file: /nonexistent/x.db\"))");
+}
+
+#[test]
+fn a_dropped_transaction_rolls_back() {
+    let mut c = db();
+    {
+        let tx = c.transaction().unwrap();
+        tx.execute("DELETE FROM t", []).unwrap();
+        assert_eq!(count(&tx), 0);
+    }
+    assert_eq!(count(&c), 2);
+    {
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        tx.execute("DELETE FROM t WHERE i=1", []).unwrap();
+        tx.commit().unwrap();
+    }
+    assert_eq!(count(&c), 1);
+    {
+        let tx = c.unchecked_transaction().unwrap();
+        tx.execute("DELETE FROM t", []).unwrap();
+        tx.rollback().unwrap();
+    }
+    assert_eq!(count(&c), 1);
+    assert!(c.is_autocommit());
+}
+
+fn fails_half_way(c: &mut Connection) -> Result<(), Error> {
+    let tx = c.transaction()?;
+    tx.execute("DELETE FROM t", [])?;
+    tx.execute("DELETE FROM nope", [])?;
+    tx.commit()
+}
+
+#[test]
+fn an_early_return_rolls_back() {
+    let mut c = db();
+    assert!(fails_half_way(&mut c).is_err());
+    assert!(c.is_autocommit());
+    assert_eq!(count(&c), 2);
+}
+
+#[test]
+fn pragmas() {
+    let c = db();
+    let before: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+    assert_eq!(before, 0);
+    c.pragma_update(None, "user_version", 13_i64).unwrap();
+    let after: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+    assert_eq!(after, 13);
+    c.pragma_update(None, "journal_mode", "MEMORY").unwrap();
+    assert_eq!(c.execute("UPDATE t SET n=7", []).unwrap(), 2);
+}
+
+fn pair(row: &Row<'_>) -> Result<(i64, String), Error> {
+    Ok((row.get(0)?, row.get(1)?))
+}
+
+#[test]
+fn prepared_statements() {
+    let c = db();
+    let mut statement = c.prepare("SELECT i, s FROM t ORDER BY i").unwrap();
+    assert!(statement.exists([]).unwrap());
+    let all = statement.query_map([], |r| pair(r)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert_eq!(format!("{:?}", all), "[(1, \"a\"), (2, \"héllo\")]");
+    let mut seen: Vec<i64> = Vec::new();
+    for row in statement.query_map([], |r| r.get::<_, i64>(0)).unwrap() {
+        seen.push(row.unwrap());
+    }
+    assert_eq!(seen, vec![1, 2]);
+    let ids: Vec<String> = statement.query_map([], |r| r.get::<_, i64>(0)).unwrap().map(|r| r.map(|n| format!("#{}", n))).collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert_eq!(ids.join(","), "#1,#2");
+    let mut update = c.prepare_cached("UPDATE t SET n = ?1 WHERE i = ?2").unwrap();
+    assert_eq!(update.execute([9_i64, 1]).unwrap(), 1);
+    assert_eq!(update.execute(params![9_i64, 2_i64]).unwrap(), 1);
+    assert_eq!(update.execute(params![9_i64, 3_i64]).unwrap(), 0);
+}
+
+#[test]
+fn one_row_and_counts() {
+    let c = db();
+    assert_eq!(c.total_changes(), 2);
+    assert_eq!(c.query_one("SELECT s FROM t WHERE i=?1", [1_i64], |r| r.get::<_, String>(0)).unwrap(), "a");
+    assert_eq!(shown(c.query_one("SELECT s FROM t", [], |r| r.get::<_, String>(0))), "Query returned more than one row | QueryReturnedMoreThanOneRow");
+    assert_eq!(shown(c.query_one("SELECT s FROM t WHERE i=9", [], |r| r.get::<_, String>(0))), "Query returned no rows | QueryReturnedNoRows");
+    assert_eq!(shown(c.query_one("SELECT s FROM t", [], |r| r.get::<_, i64>(0))), "Invalid column type Text at index: 0, name: s | InvalidColumnType(0, \"s\", Text)");
+    let known: bool = c.prepare_cached("SELECT EXISTS(SELECT 1 FROM t WHERE s=?1)").unwrap().query_row(["a"], |r| r.get(0)).unwrap();
+    assert!(known);
+    c.execute("UPDATE t SET n=1", []).unwrap();
+    assert_eq!(c.total_changes(), 4);
+    let code = c.execute("DELETE FROM nope", []).unwrap_err().sqlite_error_code().map(|code| format!("{code:?}"));
+    assert_eq!(code.as_deref(), Some("Unknown"));
+    assert!(Error::QueryReturnedNoRows.sqlite_error_code().is_none());
+    assert_eq!(c.execute("DELETE FROM t WHERE s=?1 OR n=?2", params![Some("a".to_string()), None::<i64>]).unwrap(), 1);
+}
+
+mod shapes;
+
+fn main() {}

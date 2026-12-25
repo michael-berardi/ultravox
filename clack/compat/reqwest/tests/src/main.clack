@@ -1,0 +1,750 @@
+// Uses reqwest from outside the package, against server.py on this computer. No test needs the network.
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::{Certificate, Client, Method, RequestBuilder, StatusCode, Url};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::io::BufRead;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
+fn main() {}
+
+struct Server {
+    // Its standard input: the server ends when this program does.
+    _child: std::process::Child,
+    ports: Value,
+}
+
+static SERVER: LazyLock<Server> = LazyLock::new(|| {
+    let mut child = std::process::Command::new("python3")
+        .arg("server.py")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("python3 is needed for the tests");
+    let mut line = String::new();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap());
+    lines.read_line(&mut line).unwrap();
+    Server { _child: child, ports: serde_json::from_str(&line).expect("server.py did not start") }
+});
+
+fn port(name: &str) -> i64 { SERVER.ports[name].as_i64().unwrap() }
+fn at(path: &str) -> String { format!("http://127.0.0.1:{}{}", port("plain"), path) }
+fn tls(name: &str, path: &str) -> String { format!("https://localhost:{}{}", port(name), path) }
+fn ms(n: u64) -> Duration { Duration::from_millis(n) }
+
+fn quiet() -> Client { Client::builder().no_proxy().timeout(Duration::from_secs(10)).build().unwrap() }
+fn root() -> Certificate { Certificate::from_pem(SERVER.ports["root"].as_str().unwrap().as_bytes()).unwrap() }
+fn trusting() -> Client { Client::builder().no_proxy().timeout(Duration::from_secs(10)).add_root_certificate(root()).build().unwrap() }
+
+/// Error and all its causes, as tls_probe.rs puts them together.
+fn whole(error: &reqwest::Error) -> String {
+    let mut detail = error.to_string();
+    let mut source = error.source();
+    for _ in 0..8 {
+        let Some(cause) = source else { break };
+        detail.push_str(&format!(": {cause}"));
+        source = cause.source();
+    }
+    detail
+}
+
+async fn error_of(request: RequestBuilder) -> reqwest::Error {
+    match request.send().await {
+        Ok(r) => panic!("an answer: {}", r.status()),
+        Err(e) => e,
+    }
+}
+
+fn has_line(echo: &Value, line: &str) -> bool { echo["lines"].as_array().unwrap().iter().any(|l| l.as_str() == Some(line)) }
+fn has_name(echo: &Value, name: &str) -> bool { echo["lines"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().to_lowercase().starts_with(&format!("{}:", name))) }
+
+// ---- URLs ----
+
+fn shown(r: &Result<Url, reqwest::url::ParseError>) -> Value {
+    match r {
+        Ok(u) => json!([u.as_str(), u.scheme(), u.username(), u.password(), u.host_str(), u.domain(), u.port(), u.port_or_known_default(), u.path(), u.query(), u.fragment(), u.origin().ascii_serialization()]),
+        Err(e) => json!(e.to_string()),
+    }
+}
+
+// urls.jsonl: [input, base, what the url crate 2.5.8 answers, what the standard says where that is something else (three rows)].
+#[test]
+fn urls_as_the_url_crate_reads_them() {
+    let mut rows = 0;
+    let mut wrong: Vec<String> = Vec::new();
+    for line in include_str!("../urls.jsonl").lines() {
+        let row: Value = serde_json::from_str(&line).unwrap();
+        let input = row[0].as_str().unwrap();
+        let got = match row[1].as_str() {
+            Some(base) => Url::parse(base).unwrap().join(input),
+            None => Url::parse(input),
+        };
+        rows += 1;
+        let want = if row[3].is_null() { row[2].clone() } else { row[3].clone() };
+        if shown(&got) != want {
+            wrong.push(format!("{}\n    here  {}\n    want  {}", row[0], shown(&got), want));
+        }
+    }
+    assert_eq!(rows, 249);
+    assert!(wrong.is_empty(), "{} of {}:\n{}", wrong.len(), rows, wrong.join("\n"));
+}
+
+#[test]
+fn urls_are_changed_in_place() {
+    // ultrabot_chat.rs
+    let port = 8642;
+    let mut url = Url::parse(&format!("http://127.0.0.1:{port}/api/sessions/")).expect("loopback URL");
+    url.path_segments_mut().expect("HTTP path").pop_if_empty().push("20260102_030405:abc/../1?x#y%").push("intake");
+    assert_eq!(url.as_str(), "http://127.0.0.1:8642/api/sessions/20260102_030405:abc%2F..%2F1%3Fx%23y%25/intake");
+    url.path_segments_mut().unwrap().push("..").pop().clear().push("a");
+    assert_eq!(url.path(), "/a");
+    assert!(Url::parse("mailto:a@b").unwrap().path_segments_mut().is_err());
+    url.query_pairs_mut().append_pair("a b", "c&d=é").append_pair("e", "");
+    assert_eq!(url.query(), Some("a+b=c%26d%3D%C3%A9&e="));
+    let pairs: Vec<(String, String)> = url.query_pairs().collect();
+    assert_eq!(pairs, vec![("a b".to_string(), "c&d=é".to_string()), ("e".to_string(), String::new())]);
+    url.set_query(None);
+    url.set_fragment(Some("f g"));
+    url.set_path("x/../y z?");
+    assert!(url.set_port(Some(80)).is_ok() && url.set_host(Some("BÜCHER.example")).is_ok() && url.set_scheme("https").is_ok());
+    assert!(url.set_username("u:").is_ok() && url.set_password(Some("p@")).is_ok());
+    assert_eq!(url.as_str(), "https://u%3A:p%40@xn--bcher-kva.example/y%20z%3F#f%20g");
+    assert!(url.set_scheme("foo").is_err() && url.set_host(Some("a b")).is_err() && url.set_host(None).is_err());
+    let segments: Vec<String> = Url::parse("http://h/a/b%2F/").unwrap().path_segments().unwrap().collect();
+    assert_eq!(segments, vec!["a".to_string(), "b%2F".to_string(), String::new()]);
+    // An opaque origin is only equal to itself.
+    let a = Url::parse("data:x").unwrap().origin();
+    assert!(a == a.clone() && a != Url::parse("data:x").unwrap().origin());
+    assert!(!format!("{:?}", Url::parse("https://u:secret@h/secret?secret").unwrap()).contains("secret"));
+}
+
+// updater.rs and update_center.rs
+fn valid_private_download_url(value: &str) -> bool {
+    reqwest::Url::parse(value).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host_str() == Some("software.implosecybernetics.com")
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port_or_known_default() == Some(443)
+            && url.path().starts_with("/api/v1/ultraterm/download/")
+    })
+}
+
+#[test]
+fn download_addresses_that_only_look_right_are_refused() {
+    assert!(valid_private_download_url("https://software.implosecybernetics.com/api/v1/ultraterm/download/a?x=1"));
+    assert!(valid_private_download_url("HTTPS://SOFTWARE.implosecybernetics.com:443/api/v1/ultraterm/download/a"));
+    for bad in [
+        "http://software.implosecybernetics.com/api/v1/ultraterm/download/a",
+        "https://software.implosecybernetics.com:444/api/v1/ultraterm/download/a",
+        "https://software.implosecybernetics.com@evil.example/api/v1/ultraterm/download/a",
+        "https://u@software.implosecybernetics.com/api/v1/ultraterm/download/a",
+        "https://:p@software.implosecybernetics.com/api/v1/ultraterm/download/a",
+        "https://evil.example\\@software.implosecybernetics.com/api/v1/ultraterm/download/a",
+        "https://software.implosecybernetics.com.evil.example/api/v1/ultraterm/download/a",
+        "https://software.implosecybernetics.com./api/v1/ultraterm/download/a",
+        "https://software.implosecybernetics.com/api/v1/ultraterm/download/../../x",
+        "https://software.implosecybernetics.com/api/v1/ultraterm/download/%2e%2e/%2E./x",
+        "/api/v1/ultraterm/download/a",
+        "",
+    ] {
+        assert!(!valid_private_download_url(bad), "{bad}");
+    }
+}
+
+// ---- headers and requests ----
+
+#[test]
+fn header_rules() {
+    assert_eq!(HeaderName::from_bytes(b"X-Api-Key").unwrap().as_str(), "x-api-key");
+    for bad in ["", "a b", "a:", "é", "a\r\n", "a\0"] {
+        assert!(HeaderName::from_bytes(bad.as_bytes()).is_err(), "{bad:?}");
+    }
+    for bad in ["a\r\nb: c", "a\nb", "a\0", "\u{7f}", "é"] {
+        assert!(HeaderValue::from_str(bad).is_err(), "{bad:?}");
+    }
+    assert!(HeaderValue::from_str("a\tb ~").is_ok());
+    let odd = HeaderValue::from_bytes(&[65, 233]).unwrap();
+    assert!(odd.to_str().is_err() && odd.as_bytes().len() == 2);
+    let mut secret = HeaderValue::from_str("Bearer hush").unwrap();
+    secret.set_sensitive(true);
+    assert!(secret.is_sensitive() && secret.to_str().unwrap() == "Bearer hush");
+    let mut map = HeaderMap::new();
+    map.insert(AUTHORIZATION, secret);
+    map.append("x-a", HeaderValue::from_static("1"));
+    map.append("X-A", HeaderValue::from_static("2"));
+    assert_eq!(map.get_all("x-a").len(), 2);
+    assert_eq!(map.get("X-a").unwrap().to_str().unwrap(), "1");
+    assert_eq!(format!("{:?}", map), "{\"authorization\": Sensitive, \"x-a\": \"1\", \"x-a\": \"2\"}");
+    map.insert("x-a", HeaderValue::from_static("3"));
+    assert_eq!(map.len(), 2);
+    assert!(map.remove("x-a").is_some() && !map.contains_key("x-a") && map.get("a b").is_none());
+}
+
+#[test]
+async fn a_bad_header_or_address_fails_when_it_is_sent() {
+    let client = quiet();
+    for request in [client.get(at("/echo")).header("x-a", "a\r\nx-b: c"), client.get(at("/echo")).header("a b", "c"), client.get(at("/echo")).bearer_auth("a\nb"), client.get("/echo"), client.get("nonsense://x/"), client.get("http://"), client.get(at("/echo")).query(&5)] {
+        let error = error_of(request).await;
+        assert!(error.is_builder() && !error.is_connect() && !error.is_request(), "{}", whole(&error));
+    }
+    assert_eq!(whole(&error_of(client.get("/echo")).await), "builder error: relative URL without a base");
+}
+
+// distribution.rs
+fn sign_device_request(request: RequestBuilder, access_key: &str, timestamp: &str, device_id: &String) -> RequestBuilder {
+    request
+        .bearer_auth(&access_key)
+        .header("x-implose-timestamp", timestamp)
+        .header("x-implose-signature", format!("sig-{timestamp}"))
+        .header("x-implose-device-id", device_id)
+        .header("x-implose-version", env!("CARGO_PKG_VERSION"))
+}
+
+#[test]
+async fn what_is_sent() {
+    let client = Client::builder().no_proxy().user_agent(concat!("ultraterm/", env!("CARGO_PKG_VERSION"))).build().unwrap();
+    let request = client.get(at("/echo?a=1")).query(&[("current", "1 2&3"), ("b", "é")]).header(ACCEPT, "application/json");
+    let device = "device-1".to_string();
+    let echo: Value = sign_device_request(request, "imp_key", "17", &device).send().await.unwrap().json().await.unwrap();
+    assert_eq!(echo["lines"][0], "GET /echo?a=1&current=1+2%263&b=%C3%A9 HTTP/1.1");
+    for line in [format!("host: 127.0.0.1:{}", port("plain")).as_str(), "accept: application/json", "user-agent: ultraterm/0.1.0", "authorization: Bearer imp_key", "x-implose-timestamp: 17", "x-implose-signature: sig-17", "x-implose-device-id: device-1"] {
+        assert!(has_line(&echo, line), "{line} is not in {echo}");
+    }
+    assert!(!has_name(&echo, "content-length") && !has_name(&echo, "content-type"));
+
+    let echo: Value = client.post(at("/echo")).json(&json!({"message": "hé"})).send().await.unwrap().json().await.unwrap();
+    assert_eq!(echo["body"], "{\"message\":\"h\u{c3}\u{a9}\"}");
+    assert!(has_line(&echo, "content-type: application/json") && has_line(&echo, "content-length: 17") && has_line(&echo, "accept: */*"));
+
+    // The bytes that are signed are the bytes that are sent, and a type that is there stays. (ultrabot_onboarding.rs)
+    let body: Vec<u8> = serde_json::to_vec(&json!({"a": 1})).unwrap();
+    let echo: Value = client.post(at("/echo")).header(CONTENT_TYPE, "application/json").body(body).send().await.unwrap().json().await.unwrap();
+    assert_eq!(echo["body"], "{\"a\":1}");
+    let echo: Value = client.put(at("/echo")).header(CONTENT_TYPE, "x/y").json(&[1, 2]).send().await.unwrap().json().await.unwrap();
+    assert!(has_line(&echo, "content-type: x/y") && !has_line(&echo, "content-type: application/json") && echo["body"] == "[1,2]");
+    let echo: Value = client.post(at("/echo")).form(&[("a", "b c"), ("d", "&")]).send().await.unwrap().json().await.unwrap();
+    assert!(echo["body"] == "a=b+c&d=%26" && has_line(&echo, "content-type: application/x-www-form-urlencoded"));
+
+    let echo: Value = client.post(at("/echo")).send().await.unwrap().json().await.unwrap();
+    assert!(has_line(&echo, "content-length: 0"));
+    let echo: Value = client.request(Method::DELETE, at("/echo")).header("Content-Length", "5").header("Transfer-Encoding", "chunked").send().await.unwrap().json().await.unwrap();
+    assert!(has_line(&echo, "content-length: 0") && !has_name(&echo, "transfer-encoding"), "{echo}");
+    let login = format!("http://us%20er:p%40ss@127.0.0.1:{}/echo", port("plain"));
+    let echo: Value = client.get(login).send().await.unwrap().json().await.unwrap();
+    assert!(has_line(&echo, "authorization: Basic dXMgZXI6cEBzcw=="), "{echo}");
+    let echo: Value = client.get(at("/echo")).basic_auth("u", Some("p")).send().await.unwrap().json().await.unwrap();
+    assert!(has_line(&echo, "authorization: Basic dTpw"));
+
+    let mut defaults = HeaderMap::new();
+    defaults.insert("x-default", HeaderValue::from_static("d"));
+    defaults.insert("x-both", HeaderValue::from_static("d"));
+    let client = Client::builder().no_proxy().default_headers(defaults).build().unwrap();
+    let echo: Value = client.get(at("/echo")).header("x-both", "own").send().await.unwrap().json().await.unwrap();
+    assert!(has_line(&echo, "x-default: d") && has_line(&echo, "x-both: own") && !has_line(&echo, "x-both: d"));
+}
+
+#[test]
+fn a_built_request_can_be_looked_at() {
+    // distribution.rs, its own tests
+    let request = sign_device_request(reqwest::Client::new().get("https://software.implosecybernetics.com/api/v1/ultraterm/update?current=1.0.0"), "key", "5", &"d".to_string()).build().unwrap();
+    let header = |name: &str| request.headers().get(name).unwrap().to_str().unwrap().to_string();
+    assert_eq!(header("x-implose-timestamp"), "5");
+    assert_eq!(header("authorization"), "Bearer key");
+    assert!(request.body().is_none());
+    assert_eq!(request.url().host_str(), Some("software.implosecybernetics.com"));
+    assert_eq!(request.method(), &Method::GET);
+    assert!(!format!("{:?}", request).contains("Bearer"));
+}
+
+// ---- status codes ----
+
+fn kind_of(status: StatusCode) -> &'static str {
+    // update_center.rs matches on them
+    match status {
+        reqwest::StatusCode::UNAUTHORIZED => "unauthorized",
+        reqwest::StatusCode::FORBIDDEN => "forbidden",
+        reqwest::StatusCode::NOT_FOUND => "not found",
+        _ => "other",
+    }
+}
+
+#[test]
+async fn status_codes() {
+    let client = quiet();
+    let mut seen: Vec<String> = Vec::new();
+    for code in [200, 202, 304, 401, 403, 404, 418, 429, 500, 503, 599] {
+        let response = client.get(at(&format!("/status/{code}"))).send().await.unwrap();
+        assert_eq!(response.status().as_u16(), code);
+        assert_eq!(response.status().is_success(), code < 300);
+        assert_eq!(response.headers().get("x-one").unwrap().to_str().unwrap(), "1");
+        assert_eq!(response.headers().get("X-Mixed").and_then(|v| v.to_str().ok()), Some("spaced"));
+        assert_eq!(response.headers().get_all("x-one").len(), 2);
+        seen.push(format!("{} {}", response.status(), kind_of(response.status())));
+        match response.error_for_status() {
+            Ok(r) => assert!(r.status().as_u16() < 400),
+            Err(e) => assert!(code >= 400 && e.is_status() && e.status().unwrap().as_u16() == code && !e.is_request()),
+        }
+    }
+    assert_eq!(seen[3..6], ["401 Unauthorized unauthorized".to_string(), "403 Forbidden forbidden".to_string(), "404 Not Found not found".to_string()]);
+    assert_eq!(seen[10], "599 <unknown status code> other");
+    let error = client.get(at("/status/503?token=hush")).send().await.unwrap().error_for_status().unwrap_err();
+    assert_eq!(error.to_string(), format!("HTTP status server error (503 Service Unavailable) for url (http://127.0.0.1:{})", port("plain")));
+    assert_eq!(error.url().unwrap().query(), Some("token=hush"));
+    assert_eq!(error.without_url().to_string(), "HTTP status server error (503 Service Unavailable)");
+}
+
+// ---- JSON ----
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct Manifest {
+    current_version: String,
+    update_available: bool,
+    #[serde(default)]
+    sha256: Option<String>,
+}
+
+fn say(text: &str) -> String {
+    let mut url = Url::parse(&at("/raw")).unwrap();
+    url.query_pairs_mut().append_pair("say", text);
+    url.to_string()
+}
+
+fn said(body: &str) -> String { say(&format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{}", body.len(), body)) }
+
+#[test]
+async fn json_into_types() {
+    let client = quiet();
+    let manifest = client.get(said("{\"currentVersion\":\"1.2.3\",\"updateAvailable\":true}")).send().await.unwrap().json::<Manifest>().await.unwrap();
+    assert_eq!(manifest, Manifest { current_version: "1.2.3".to_string(), update_available: true, sha256: None });
+    let value = client.get(said("[1,{\"a\":null}]")).send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(value, json!([1, {"a": null}]));
+    for bad in ["{\"currentVersion\":\"1\",\"updateAvailable\":\"hush\"}", "hush", ""] {
+        let error = match client.get(said(bad)).send().await.unwrap().json::<Manifest>().await {
+            Ok(_) => panic!("read {bad:?}"),
+            Err(e) => e,
+        };
+        assert!(error.is_decode() && !error.is_body());
+        assert!(whole(&error).starts_with("error decoding response body for url (http://127.0.0.1:"), "{}", whole(&error));
+        assert!(!whole(&error).contains("hush") && !format!("{:?}", error).contains("hush"), "{}", whole(&error));
+    }
+    assert_eq!(client.get(say("HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\na\u{ff}b")).send().await.unwrap().text().await.unwrap(), "a\u{fffd}b");
+}
+
+// ---- redirects ----
+
+#[test]
+async fn redirects_are_followed_up_to_the_limit_or_not_at_all() {
+    let none = Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let response = none.get(at("/redirect/302?to=/echo")).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers().get("location").unwrap().to_str().unwrap(), "/echo");
+    assert_eq!(response.text().await.unwrap(), "moved");
+
+    let client = quiet();
+    let response = client.get(at("/steps/10")).send().await.unwrap();
+    assert_eq!((response.status().as_u16(), response.url().path()), (200, "/steps/0"));
+    for request in [client.get(at("/steps/11")), client.get(at("/loop/0"))] {
+        let error = error_of(request).await;
+        assert!(error.is_redirect() && whole(&error).contains("too many redirects"), "{}", whole(&error));
+    }
+    let two = Client::builder().no_proxy().redirect(reqwest::redirect::Policy::limited(2)).build().unwrap();
+    assert!(two.get(at("/steps/2")).send().await.is_ok() && two.get(at("/steps/3")).send().await.is_err());
+
+    // Without a place to go the redirect is the answer; to something that is not HTTP it is an error.
+    assert_eq!(client.get(at("/redirect/302")).send().await.unwrap().status().as_u16(), 302);
+    assert_eq!(client.get(at("/redirect/300?to=/echo")).send().await.unwrap().status().as_u16(), 300);
+    assert!(error_of(client.get(at("/redirect/302?to=ftp://h/x"))).await.is_redirect());
+}
+
+#[test]
+async fn redirects_change_the_method_as_the_crate_does() {
+    let client = quiet();
+    for (code, method, body) in [(301, "GET", ""), (302, "GET", ""), (303, "GET", ""), (307, "POST", "{\"a\":1}"), (308, "POST", "{\"a\":1}")] {
+        let echo: Value = client.post(at(&format!("/redirect/{code}?to=/echo"))).bearer_auth("k").json(&json!({"a": 1})).send().await.unwrap().json().await.unwrap();
+        assert_eq!(echo["lines"][0], format!("{method} /echo HTTP/1.1"));
+        assert_eq!(echo["body"], body);
+        assert_eq!(has_name(&echo, "content-type"), code > 303);
+        // The same scheme, host and port may see the credential again.
+        assert!(has_line(&echo, "authorization: Bearer k") && !has_name(&echo, "referer"));
+    }
+    let echo: Value = client.put(at("/redirect/302?to=/echo")).body("x").send().await.unwrap().json().await.unwrap();
+    assert_eq!((echo["lines"][0].as_str(), echo["body"].as_str()), (Some("PUT /echo HTTP/1.1"), Some("x")));
+}
+
+#[test]
+async fn a_redirect_takes_no_credential_to_another_origin() {
+    let client = Client::builder().no_proxy().user_agent("agent/1").build().unwrap();
+    for place in [format!("http://127.0.0.1:{}/echo", port("second")), format!("http://localhost:{}/echo", port("plain")), format!("//u:p@localhost:{}/echo", port("plain"))] {
+        let mut key = HeaderValue::from_static("hush");
+        key.set_sensitive(true);
+        let request = client.get(at("/redirect/302")).query(&[("to", place.as_str())]).bearer_auth("hush").header("Cookie", "a=hush").header("X-Api-Key", "hush").header("X-Mine", key).header(ACCEPT, "a/b");
+        let echo: Value = request.send().await.unwrap().json().await.unwrap();
+        assert!(!echo.to_string().contains("hush") && !has_name(&echo, "authorization"), "{echo}");
+        assert!(has_line(&echo, "accept: a/b") && has_line(&echo, "user-agent: agent/1"));
+
+        let error = error_of(client.post(at("/redirect/307")).query(&[("to", place.as_str())]).body("code=hush")).await;
+        assert!(error.is_redirect(), "{}", whole(&error));
+    }
+}
+
+// ---- time limits ----
+
+/// Now, with the server running.
+fn start_now() -> Instant {
+    let _ = port("plain");
+    Instant::now()
+}
+
+fn took(start: Instant, least: u64, most: u64) { assert!(start.elapsed() >= ms(least) && start.elapsed() < ms(most), "{:?}", start.elapsed()); }
+
+#[test]
+async fn time_limits_while_connecting() {
+    let client = Client::builder().no_proxy().connect_timeout(ms(300)).timeout(Duration::from_secs(8)).build().unwrap();
+    // The server takes the connection and never answers the TLS greeting.
+    let start = start_now();
+    let error = error_of(client.get(tls("silent", "/"))).await;
+    took(start, 280, 1500);
+    assert!(error.is_timeout() && error.is_connect(), "{}", whole(&error));
+    // The limit for everything also counts here.
+    let start = start_now();
+    let error = error_of(quiet().get(tls("silent", "/")).timeout(ms(300))).await;
+    took(start, 280, 1500);
+    assert!(error.is_timeout() && !error.is_connect(), "{}", whole(&error));
+    // connect_timeout is over once there is a connection.
+    let client = Client::builder().no_proxy().connect_timeout(ms(200)).build().unwrap();
+    assert_eq!(client.get(at("/chunked")).send().await.unwrap().text().await.unwrap(), "onetwothree");
+}
+
+#[test]
+async fn time_limits_while_reading() {
+    let client = Client::builder().no_proxy().timeout(ms(400)).build().unwrap();
+    let start = start_now();
+    let error = error_of(client.get(at("/hang"))).await;
+    took(start, 380, 1500);
+    assert!(error.is_timeout() && error.is_request() && !error.is_connect() && whole(&error).ends_with(": operation timed out"), "{}", whole(&error));
+
+    let start = start_now();
+    let mut response = client.get(at("/stall")).send().await.unwrap();
+    assert_eq!(response.chunk().await.unwrap().unwrap(), b"part".to_vec());
+    let error = response.chunk().await.unwrap_err();
+    took(start, 380, 1500);
+    assert!(error.is_timeout() && error.is_body(), "{}", whole(&error));
+
+    // Bytes that keep coming do not move the limit.
+    let start = start_now();
+    let mut response = client.get(at("/drip")).send().await.unwrap();
+    let mut pieces = 0;
+    let error = loop {
+        match response.chunk().await {
+            Ok(Some(_)) => pieces += 1,
+            Ok(None) => panic!("an end"),
+            Err(e) => break e,
+        }
+    };
+    took(start, 380, 1500);
+    assert!(error.is_timeout() && pieces >= 2 && pieces <= 6);
+    // The request's own limit is in place of the client's.
+    assert_eq!(client.get(at("/chunked")).timeout(Duration::from_secs(5)).send().await.unwrap().text().await.unwrap(), "onetwothree");
+}
+
+#[test]
+async fn a_task_can_give_up_a_request() {
+    let client = quiet();
+    let place = at("/hang");
+    let start = start_now();
+    assert!(tokio::time::timeout(ms(200), client.get(place).send()).await.is_err());
+    took(start, 180, 1200);
+    let start = start_now();
+    let request = tokio::spawn(async move { quiet().get(at("/hang")).send().await.is_ok() });
+    tokio::time::sleep(ms(150)).await;
+    request.abort();
+    assert!(request.await.is_err());
+    took(start, 140, 1200);
+}
+
+// ---- bodies ----
+
+#[test]
+async fn a_chunked_body_comes_piece_by_piece() {
+    let start = start_now();
+    let mut response = quiet().get(at("/chunked")).send().await.unwrap();
+    assert!(response.content_length().is_none());
+    let mut words: Vec<String> = Vec::new();
+    let mut first: Option<Duration> = None;
+    while let Some(chunk) = response.chunk().await.unwrap() {
+        if first.is_none() {
+            first = Some(start.elapsed());
+        }
+        words.push(String::from_utf8(chunk).unwrap());
+    }
+    assert_eq!(words, vec!["one".to_string(), "two".to_string(), "three".to_string()]);
+    // The first was there before the server had written the last.
+    assert!(first.unwrap() < ms(290) && start.elapsed() >= ms(290), "{:?} {:?}", first, start.elapsed());
+    assert!(response.chunk().await.unwrap().is_none());
+}
+
+fn is_big(bytes: &Vec<u8>) -> bool { bytes.len() == 5242880 && bytes[255] == 255 && bytes[256] == 0 && bytes[5242879] == 255 && bytes[3000001] == (3000001 % 256) as u8 }
+
+#[test]
+async fn large_bodies() {
+    let client = quiet();
+    for path in ["/big", "/bigchunked"] {
+        let mut response = client.get(at(path)).send().await.unwrap();
+        assert_eq!(response.content_length(), if path == "/big" { Some(5242880) } else { None });
+        let mut all: Vec<u8> = Vec::new();
+        let mut pieces = 0;
+        while let Some(chunk) = response.chunk().await.unwrap() {
+            assert!(!chunk.is_empty() && chunk.len() < 4000000);
+            all.extend_from_slice(&chunk);
+            pieces += 1;
+        }
+        assert!(is_big(&all) && pieces > 5, "{path}: {} in {pieces}", all.len());
+    }
+    let sent = client.get(at("/big")).send().await.unwrap().bytes().await.unwrap();
+    assert!(is_big(&sent));
+    let body: Vec<u8> = vec![b'x'; 3000000];
+    let echo: Value = client.post(at("/echo")).body(body).send().await.unwrap().json().await.unwrap();
+    assert_eq!(echo["body"].as_str().unwrap().len(), 3000000);
+}
+
+// ultrabot_hermes.rs
+enum BodyError {
+    TooLarge,
+    Interrupted,
+}
+
+async fn read_bounded(mut response: reqwest::Response, max: usize) -> Result<Vec<u8>, BodyError> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| BodyError::Interrupted)? {
+        if chunk.len() > max.saturating_sub(bytes.len()) {
+            return Err(BodyError::TooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+#[test]
+async fn a_limit_holds_while_the_body_comes() {
+    let client = quiet();
+    assert!(matches!(read_bounded(client.get(at("/bigchunked")).send().await.unwrap(), 100000).await, Err(BodyError::TooLarge)));
+    assert!(matches!(read_bounded(client.get(say("HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nabc")).send().await.unwrap(), 100).await, Err(BodyError::Interrupted)));
+    assert!(matches!(read_bounded(client.get(at("/chunked")).send().await.unwrap(), 11).await, Ok(b) if b.len() == 11));
+}
+
+#[test]
+async fn answers_that_end_in_odd_ways() {
+    let client = quiet();
+    for (text, body) in [
+        ("HTTP/1.1 200 OK\r\n\r\nuntil the end", "until the end"),
+        ("HTTP/1.0 200\r\nContent-Length: 2\r\n\r\nabc", "ab"),
+        ("HTTP/1.1 200 OK\r\ncontent-length: 3\r\ncontent-length: 3\r\n\r\nabc", "abc"),
+        ("HTTP/1.1 200 OK\r\ncontent-length: 9\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n", "abc"),
+        ("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nlink: x\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok", "ok"),
+        ("HTTP/1.1 204 No Content\r\ncontent-length: 5\r\n\r\nabcde", ""),
+        ("HTTP/1.1 200 OK\ncontent-length: 2\n\nok", "ok"),
+    ] {
+        assert_eq!(client.get(say(text)).send().await.unwrap().text().await.unwrap(), body, "{text:?}");
+    }
+    let response = client.head(at("/big")).send().await.unwrap();
+    assert_eq!(response.headers().get("content-length").unwrap().to_str().unwrap(), "5242880");
+    assert_eq!(response.text().await.unwrap(), "");
+}
+
+#[test]
+async fn answers_that_are_refused() {
+    let client = quiet();
+    let many: String = (0..101).map(|i| format!("x-{i}: 1\r\n")).collect();
+    for text in [
+        "".to_string(),
+        "nonsense\r\n\r\n".to_string(),
+        "HTTP/2 200\r\n\r\n".to_string(),
+        "HTTP/1.1 20 OK\r\n\r\n".to_string(),
+        "HTTP/1.1 2000 OK\r\n\r\n".to_string(),
+        "HTTP/1.1 200 OK\r\ncontent-length: 3".to_string(),
+        "HTTP/1.1 200 OK\r\ncontent-length: 3\r\ncontent-length: 4\r\n\r\nabcd".to_string(),
+        "HTTP/1.1 200 OK\r\ncontent-length: +3\r\n\r\nabc".to_string(),
+        "HTTP/1.1 200 OK\r\ncontent-length: 99999999999999999999\r\n\r\nabc".to_string(),
+        "HTTP/1.1 200 OK\r\nno colon\r\n\r\n".to_string(),
+        "HTTP/1.1 200 OK\r\na : b\r\n\r\n".to_string(),
+        "HTTP/1.1 200 OK\r\na: b\r\n folded\r\n\r\n".to_string(),
+        "HTTP/1.1 200 OK\r\na: b\0c\r\n\r\n".to_string(),
+        format!("HTTP/1.1 200 OK\r\n{many}\r\n"),
+    ] {
+        let error = error_of(client.get(say(&text))).await;
+        assert!(error.is_request() && !error.is_timeout() && !error.is_connect(), "{text:?}: {}", whole(&error));
+    }
+    for body in ["", "3\r\nabc\r\n", "3\r\nab", "x\r\nabc\r\n0\r\n\r\n", "3\r\nabcd\r\n0\r\n\r\n", "-3\r\nabc\r\n0\r\n\r\n", "ffffffffffffffffff\r\nabc", "3\r\nabc\r\n0\r\n"] {
+        let response = client.get(say(&format!("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n{body}"))).send().await.unwrap();
+        let error = response.text().await.unwrap_err();
+        assert!(error.is_body() && !error.is_timeout(), "{body:?}: {}", whole(&error));
+    }
+}
+
+// ---- connections ----
+
+// ultrabot_chat.rs
+fn refused(error: &reqwest::Error) -> bool {
+    let mut source = error.source();
+    while let Some(cause) = source {
+        if cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+        {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
+}
+
+#[test]
+async fn no_connection() {
+    let client = quiet();
+    let start = start_now();
+    let error = error_of(client.get(format!("http://127.0.0.1:{}/hush?hush", port("closed")))).await;
+    took(start, 0, 1500);
+    assert!(refused(&error) && error.is_connect() && error.is_request() && !error.is_timeout());
+    assert_eq!(whole(&error), format!("error sending request for url (http://127.0.0.1:{}): client error (Connect): tcp connect error: Connection refused (os error 61)", port("closed")));
+    // .invalid never has an address (RFC 6761).
+    let error = error_of(client.get("http://ultraterm.invalid/")).await;
+    assert!(error.is_connect() && !refused(&error) && whole(&error).contains("dns error"), "{}", whole(&error));
+    let error = error_of(client.get(at("/raw?say="))).await;
+    assert!(!refused(&error) && !error.is_connect());
+}
+
+#[test]
+async fn pinned_addresses_are_the_only_ones() {
+    let local = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let client = Client::builder().no_proxy().timeout(Duration::from_secs(5)).resolve_to_addrs("usage.example.com", &[local.clone()]).resolve_to_addrs("none.example.com", &Vec::<std::net::SocketAddr>::new()).build().unwrap();
+    let echo: Value = client.get(format!("http://USAGE.example.com:{}/echo", port("plain"))).send().await.unwrap().json().await.unwrap();
+    assert!(has_line(&echo, &format!("host: usage.example.com:{}", port("plain"))));
+    assert!(error_of(client.get(format!("http://none.example.com:{}/echo", port("plain")))).await.is_connect());
+    assert!(Client::builder().resolve("usage.example.com", "[::1]:443").build().is_ok());
+    assert!(Client::builder().resolve("usage.example.com", "localhost:443").build().unwrap_err().is_builder());
+    // The certificate has to be for the name, not for the address.
+    let client = Client::builder().no_proxy().add_root_certificate(root()).resolve("other.example", local.clone()).resolve("usage.example.com", local).build().unwrap();
+    assert!(client.get(format!("https://other.example:{}/echo", port("other"))).send().await.is_ok());
+    let error = error_of(client.get(format!("https://usage.example.com:{}/echo", port("other")))).await;
+    assert!(whole(&error).contains("invalid peer certificate: NotValidForName"), "{}", whole(&error));
+}
+
+#[test]
+async fn https_only() {
+    let client = Client::builder().no_proxy().https_only(true).add_root_certificate(root()).build().unwrap();
+    assert!(error_of(client.get(at("/echo"))).await.is_builder());
+    assert!(client.get(tls("good", "/echo")).send().await.is_ok());
+    let error = error_of(client.get(tls("good", "/redirect/302")).query(&[("to", at("/echo"))])).await;
+    assert!(error.is_redirect(), "{}", whole(&error));
+}
+
+// tls_probe.rs
+fn certificate_rejection(detail: &str) -> bool {
+    let text = detail.to_ascii_lowercase();
+    text.contains("invalid peer certificate")
+        || text.contains("certificate verify failed")
+        || text.contains("certdistrusted")
+        || text.contains("unknownissuer")
+}
+
+#[test]
+async fn wrong_certificates_are_refused() {
+    // Without the root of the tests nothing here is trusted, also after a client that trusts it was there.
+    let good = trusting().get(tls("good", "/echo")).send().await.unwrap();
+    assert_eq!(good.status(), StatusCode::OK);
+    for name in ["good", "self", "old", "other"] {
+        let error = error_of(quiet().get(tls(name, "/echo")).bearer_auth("hush")).await;
+        assert!(certificate_rejection(&whole(&error)) && error.is_connect() && !error.is_timeout(), "{name}: {}", whole(&error));
+    }
+    for (name, words) in [("self", "UnknownIssuer"), ("other", "NotValidForName"), ("old", "Expired")] {
+        let error = error_of(trusting().get(tls(name, "/echo"))).await;
+        assert!(whole(&error).ends_with(&format!("invalid peer certificate: {words}")), "{name}: {}", whole(&error));
+    }
+    // The good one is for the name and not for the address.
+    let error = error_of(trusting().get(format!("https://127.0.0.1:{}/echo", port("good")))).await;
+    assert!(whole(&error).contains("NotValidForName"), "{}", whole(&error));
+    let error = error_of(trusting().get(format!("https://localhost:{}/echo", port("plain")))).await;
+    assert!(error.is_connect() && !certificate_rejection(&whole(&error)), "{}", whole(&error));
+    assert!(Certificate::from_pem(b"nonsense").is_err());
+}
+
+#[test]
+async fn tls_is_new_and_strong() {
+    let response = trusting().get(tls("good", "/bigchunked")).send().await.unwrap();
+    // TLS 1.3 with AES-256-GCM. That X25519MLKEM768 comes first is in the README: this server cannot tell.
+    assert_eq!(response.tls_session(), (0x0304, 0x1302));
+    assert!(is_big(&response.bytes().await.unwrap()));
+    assert_eq!(quiet().get(at("/echo")).send().await.unwrap().tls_session(), (0, 0));
+}
+
+#[test]
+async fn many_at_once() {
+    let client = trusting();
+    let mut tasks: Vec<tokio::task::JoinHandle<usize>> = Vec::new();
+    for i in 0..24 {
+        let client = client.clone();
+        tasks.push(tokio::spawn(async move {
+            let url = if i % 2 == 0 { at("/big") } else { tls("good", "/chunked") };
+            client.get(url).send().await.unwrap().bytes().await.unwrap().len()
+        }));
+    }
+    let mut total = 0;
+    for task in tasks {
+        total += task.await.unwrap();
+    }
+    assert_eq!(total, 12 * 5242880 + 12 * 11);
+}
+
+// The only test that changes the environment; the clients of all others are made with no_proxy().
+#[test]
+async fn proxies_from_the_environment() {
+    let there = format!("http://us:p%40@127.0.0.1:{}", port("second"));
+    std::env::set_var("HTTP_PROXY", &there);
+    std::env::set_var("HTTPS_PROXY", &there);
+    std::env::set_var("NO_PROXY", "example.net, 10.0.0.0/8 ,localhost.example");
+    let client = Client::builder().timeout(Duration::from_secs(8)).add_root_certificate(root()).build().unwrap();
+    let echo: Value = client.get("http://far.invalid/echo?a").send().await.unwrap().json().await.unwrap();
+    assert_eq!(echo["lines"][0], "GET http://far.invalid/echo?a HTTP/1.1");
+    assert!(has_line(&echo, "host: far.invalid") && has_line(&echo, "proxy-authorization: Basic dXM6cEA="), "{echo}");
+    // Through a tunnel the proxy sees neither the path nor a header, and the certificate is checked as always.
+    let far = format!("https://other.example:{}/echo?hush", port("other"));
+    let echo: Value = client.get(far).bearer_auth("hush").send().await.unwrap().json().await.unwrap();
+    assert!(has_line(&echo, "authorization: Bearer hush") && !has_name(&echo, "proxy-authorization"), "{echo}");
+    let error = error_of(client.get(format!("https://wrong.example:{}/", port("other")))).await;
+    assert!(whole(&error).contains("NotValidForName"), "{}", whole(&error));
+    let log = quiet().get(at("/proxied")).send().await.unwrap().text().await.unwrap();
+    assert!(log.contains(&format!("CONNECT other.example:{} HTTP/1.1", port("other"))) && !log.contains("hush"), "{log}");
+    for host in ["a.example.net", "example.net", "10.1.2.3"] {
+        let error = client.get(format!("http://{host}:{}/echo", port("closed"))).timeout(ms(300)).send().await;
+        assert!(error.is_err(), "{host} went through the proxy");
+    }
+    // CIDR in NO_PROXY passes a non-NUL-terminated IP slice to clk_rq_address; direct connection must bypass proxy.
+    std::env::set_var("NO_PROXY", "127.0.0.0/8");
+    let direct: Value = client.get(at("/echo")).send().await.unwrap().json().await.unwrap();
+    assert!(!has_name(&direct, "proxy-authorization"), "127.0.0.0/8 went through the proxy: {direct}");
+    std::env::remove_var("NO_PROXY");
+    // Non-NUL-terminated slice URL/host still passes TLS hostname verification cleanly.
+    let padded_url = format!("https://localhost:{}/echoTRAILING_GARBAGE", port("good"));
+    let url_slice = &padded_url[..padded_url.len() - "TRAILING_GARBAGE".len()];
+    let resp = trusting().get(url_slice).send().await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    // Wildcard NO_PROXY must bypass proxies for IP literals too, not only hostnames.
+    std::env::set_var("HTTP_PROXY", format!("http://127.0.0.1:{}", port("closed")));
+    std::env::set_var("NO_PROXY", "*");
+    let echo: Value = client.get(at("/echo")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(echo["lines"][0], "GET /echo HTTP/1.1");
+    assert!(!has_name(&echo, "proxy-authorization"), "{echo}");
+    std::env::set_var("NO_PROXY", "example.net, *");
+    assert!(client.get(at("/echo")).send().await.is_ok());
+    std::env::set_var("NO_PROXY", "example.net");
+    std::env::set_var("HTTP_PROXY", "socks5://127.0.0.1:1");
+    assert!(whole(&error_of(client.get(at("/echo"))).await).contains("proxies with socks5:// are not supported"));
+    assert!(quiet().get(at("/echo")).send().await.is_ok());
+    for name in ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"] {
+        std::env::remove_var(name);
+    }
+    assert!(client.get(at("/echo")).send().await.is_ok());
+}

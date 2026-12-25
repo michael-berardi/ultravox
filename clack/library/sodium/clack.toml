@@ -1,0 +1,11 @@
+[package]
+name = "sodium"
+version = "1.0.0"
+description = "Ed25519, X25519 and ChaCha20-Poly1305 from libsodium 1.0.23, built from its unchanged source."
+license = "ISC"
+
+[dependencies]
+
+[build]
+c_flags = ["-Ilibsodium/include/sodium", "-O2"]
+c_sources = ["c/sodium.c"]

@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const desktop = join(dirname(fileURLToPath(import.meta.url)), '..');
+const backend = join(desktop, '..', '..', 'clack');
 const forbidden = ['/api/app-' + 'telemetry', 'lds.app-' + 'telemetry'];
 
 test('desktop source contains no collection endpoint or schema', () => {
@@ -12,14 +13,14 @@ test('desktop source contains no collection endpoint or schema', () => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const path = join(dir, entry.name);
       if (entry.isDirectory()) scan(path);
-      else if (entry.isFile() && /\.(rs|ts|tsx|js|jsx)$/.test(entry.name)) {
+      else if (entry.isFile() && /\.(clack|ts|tsx|js|jsx)$/.test(entry.name)) {
         const text = readFileSync(path, 'utf8');
         for (const pattern of forbidden) assert.ok(!text.includes(pattern), `${path} contains ${pattern}`);
       }
     }
   }
   scan(join(desktop, 'src'));
-  scan(join(desktop, 'src-tauri', 'src'));
+  for (const name of ['app', 'bridge', 'control', 'core', 'desktop']) scan(join(backend, name, 'src'));
 });
 
 test('no telemetry packages in the shipped manifests', () => {
@@ -34,31 +35,31 @@ test('no telemetry packages in the shipped manifests', () => {
   ];
   for (const name of forbiddenPackages) assert.ok(!names.has(name), `${name} was added`);
 
-  const cargo = readFileSync(join(desktop, 'src-tauri', 'Cargo.toml'), 'utf8');
-  const forbiddenCrates = ['sentry', 'posthog', 'segment-analytics', 'datadog', 'opentelemetry'];
-  for (const name of forbiddenCrates) {
-    assert.ok(!new RegExp(`^\\s*${name}\\s*=`, 'm').test(cargo), `${name} crate was added`);
+  const manifest = readFileSync(join(backend, 'app', 'clack.toml'), 'utf8');
+  const forbiddenModules = ['sentry', 'posthog', 'segment-analytics', 'datadog', 'opentelemetry'];
+  for (const name of forbiddenModules) {
+    assert.ok(!new RegExp(`^\\s*${name}\\s*=`, 'm').test(manifest), `${name} was added`);
   }
 });
 
 test('startup never downloads a model on its own', () => {
-  const setup = readFileSync(join(desktop, 'src-tauri', 'src', 'lib.rs'), 'utf8');
+  const setup = readFileSync(join(backend, 'app', 'src', 'lib.clack'), 'utf8');
   const startup = setup.slice(setup.indexOf('.setup(|app|'));
-  assert.ok(startup.length > 0, 'Tauri setup block not found');
+  assert.ok(startup.length > 0, 'setup block not found');
   assert.ok(!/warm_transcription_model\(\s*\)/.test(startup), 'warm-up must state whether it may download');
   assert.ok(!/warm_transcription_model\(\s*true\s*\)/.test(startup), 'startup must not auto-download models');
-  const state = readFileSync(join(desktop, 'src-tauri', 'src', 'state.rs'), 'utf8');
+  const state = readFileSync(join(backend, 'app', 'src', 'state.clack'), 'utf8');
   assert.ok(/if allow_download && english && !ultravox_core::phonon::is_installed/.test(state),
     'Phonon-2 install must be gated on allow_download');
 });
 
 test('every update request, including the Pro service channel, goes through the gate', () => {
-  const update = readFileSync(join(desktop, 'src-tauri', 'src', 'update.rs'), 'utf8');
-  const commands = readFileSync(join(desktop, 'src-tauri', 'src', 'commands.rs'), 'utf8');
+  const update = readFileSync(join(backend, 'app', 'src', 'update.clack'), 'utf8');
+  const commands = readFileSync(join(backend, 'app', 'src', 'commands.clack'), 'utf8');
   // The command layer only reaches the network through gated_check.
   assert.ok(commands.includes('update::gated_check('), 'check_for_update must use gated_check');
   assert.ok(!/update::check\(/.test(commands), 'commands must not call the ungated check');
-  // The ungated public+service check is private to update.rs and only called from gated_check.
+  // The ungated public+service check is private to update.clack and only called from gated_check.
   assert.ok(/\nasync fn check\(current_version/.test(update), 'ungated check must stay private');
   const callers = [...update.matchAll(/[^_\w]check\(current_version\)/g)];
   assert.equal(callers.length, 1, 'only gated_check may call the public+service check');

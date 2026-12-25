@@ -1,0 +1,11 @@
+[package]
+name = "reqwest"
+version = "0.12.28"
+description = "The part of the Rust reqwest crate that UltraTerm uses: HTTP/1.1 with the TLS of macOS (Network.framework)."
+
+[dependencies]
+
+[build]
+c_sources = ["c/transport.c", "c/idna.c"]
+macos_frameworks = ["Network", "Security", "CoreFoundation"]
+link_libs = ["icucore"]

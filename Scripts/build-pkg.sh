@@ -13,7 +13,7 @@ OUTPUT_DIR="${OUTPUT_DIR:-${ROOT_DIR}/release}"
 
 PKG_PRODUCT="UltraVox"
 PKG_PATH="${OUTPUT_DIR}/${PKG_PRODUCT}-${VERSION}-${ARCH}.pkg"
-ENTITLEMENTS_PATH="${ROOT_DIR}/apps/desktop/src-tauri/Entitlements.plist"
+ENTITLEMENTS_PATH="${ROOT_DIR}/apps/desktop/macos/Entitlements.plist"
 
 if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
   TAG_VERSION="${GITHUB_REF_NAME#v}"
@@ -23,37 +23,24 @@ if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
   fi
 fi
 
+APP_PATH="${APP_PATH:-${ROOT_DIR}/build/${PRODUCT_NAME}.app}"
 if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
-  BUILD_ARGS=(build --bundles app)
-  if [[ -n "${TAURI_TARGET:-}" ]]; then
-    BUILD_ARGS+=(--target "$TAURI_TARGET")
-  fi
-  (cd "$ROOT_DIR" && CI=false pnpm --filter ultravox-desktop tauri "${BUILD_ARGS[@]}")
+  (cd "$ROOT_DIR" && ULTRAVOX_OPEN_SOURCE=1 pnpm --filter ultravox-desktop build &&
+    python3 -I clack/tools/build.py --release --open-source -o "$APP_PATH")
 fi
-
-TARGET_SEGMENT="${TAURI_TARGET:+${TAURI_TARGET}/}release"
-APP_CANDIDATES=(
-  "${ROOT_DIR}/target/${TARGET_SEGMENT}/bundle/macos/${PRODUCT_NAME}.app"
-  "${ROOT_DIR}/apps/desktop/src-tauri/target/${TARGET_SEGMENT}/bundle/macos/${PRODUCT_NAME}.app"
-)
-APP_PATH="${APP_PATH:-}"
-if [[ -z "$APP_PATH" ]]; then
-  for candidate in "${APP_CANDIDATES[@]}"; do
-    if [[ -d "$candidate" ]]; then
-      APP_PATH="$candidate"
-      break
-    fi
-  done
-fi
-if [[ -z "$APP_PATH" || ! -d "$APP_PATH" ]]; then
-  printf 'Could not locate %s.app. Checked:\n' "$PRODUCT_NAME" >&2
-  printf '  %s\n' "${APP_CANDIDATES[@]}" >&2
+if [[ ! -d "$APP_PATH" ]]; then
+  echo "Missing $APP_PATH." >&2
   exit 1
 fi
 
 if [[ ! -f "$ENTITLEMENTS_PATH" ]]; then
   echo "Missing UltraVox entitlements: $ENTITLEMENTS_PATH" >&2
   exit 1
+fi
+
+# A local test package never gets a real signature, whatever the shell has set.
+if [[ "${ALLOW_ADHOC:-0}" == "1" ]]; then
+  unset APPLE_SIGNING_IDENTITY APPLE_INSTALLER_SIGNING_IDENTITY
 fi
 
 if [[ "${REQUIRE_SIGNED:-0}" == "1" && -z "${APPLE_SIGNING_IDENTITY:-}" ]]; then

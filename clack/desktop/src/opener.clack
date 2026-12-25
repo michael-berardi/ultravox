@@ -1,0 +1,15 @@
+extern "C" {
+    #[axiom]
+    fn desktop_open_url(url: &str) -> i64;
+}
+
+/// Opens an http, https or mailto link in its usual app. `with`, another app, is not supported and never used.
+pub fn open_url(url: &str, with: Option<&str>) -> Result<(), String> {
+    if with.is_some() {
+        return Err("a link opens in its usual app".to_string());
+    }
+    if unsafe { desktop_open_url(url) } != 0 {
+        return Err(format!("this link cannot be opened: {}", url));
+    }
+    Ok(())
+}

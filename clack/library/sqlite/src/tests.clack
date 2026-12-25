@@ -1,0 +1,385 @@
+use super::*;
+
+fn none() -> Vec<Value> {
+    Vec::new()
+}
+
+fn one(v: Value) -> Vec<Value> {
+    vec![v]
+}
+
+fn text(s: &str) -> Value {
+    Value::Text(s.to_string())
+}
+
+fn temp(name: &str) -> String {
+    let path = format!("{}/clack-sqlite-{}-{}.db", std::env::temp_dir(), std::time::monotonic_ns(), name);
+    let _ = std::fs::remove_file(path.as_str());
+    let _ = std::fs::remove_file(format!("{}-wal", path).as_str());
+    let _ = std::fs::remove_file(format!("{}-shm", path).as_str());
+    path
+}
+
+fn wipe(path: &str) {
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(format!("{}-wal", path).as_str());
+    let _ = std::fs::remove_file(format!("{}-shm", path).as_str());
+}
+
+fn table(db: &Db) {
+    db.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, i INTEGER, f REAL, s TEXT, b BLOB); CREATE UNIQUE INDEX u ON t(i);").unwrap();
+}
+
+fn count(db: &Db) -> i64 {
+    db.query_row("SELECT count(*) FROM t", &none()).unwrap().int(0).unwrap()
+}
+
+#[test]
+fn values_round_trip() {
+    let path = temp("values");
+    let db = open(path.as_str()).unwrap();
+    table(&db);
+    let words = "héllo \u{1F600} 漢字 ' \"; DROP TABLE t; --\0after";
+    let values = vec![Value::Int(-9223372036854775807), Value::Float(1.5), text(words), Value::Blob(vec![0u8, 255u8, 0u8])];
+    assert_eq!(db.execute("INSERT INTO t (i, f, s, b) VALUES (?, ?, ?, ?)", &values).unwrap(), 1);
+    assert_eq!(db.last_insert_rowid(), 1);
+    assert_eq!(db.changes(), 1);
+    db.close().unwrap();
+    let again = open(path.as_str()).unwrap();
+    let row = again.query_row("SELECT i, f, s, b, NULL AS n FROM t", &none()).unwrap();
+    assert_eq!(row.int(0).unwrap(), -9223372036854775807);
+    assert!(row.float(1).unwrap() == 1.5);
+    assert_eq!(row.text(2).unwrap(), words.to_string());
+    let b = row.blob(3).unwrap();
+    assert!(b.len() == 3 && b[0] == 0u8 && b[1] == 255u8 && b[2] == 0u8);
+    assert_eq!(row.index("n").unwrap(), 4);
+    assert!(row.is_null(4).unwrap());
+    assert!(row.opt_text(4).unwrap().is_none());
+    assert_eq!(row.opt_int(0).unwrap().unwrap(), -9223372036854775807);
+    again.close().unwrap();
+    wipe(path.as_str());
+}
+
+#[test]
+fn null_and_empty() {
+    let db = open_in_memory().unwrap();
+    table(&db);
+    let empty: Vec<u8> = Vec::new();
+    db.execute("INSERT INTO t (i, f, s, b) VALUES (?, ?, ?, ?)", &vec![Value::Null, Value::Null, text(""), Value::Blob(empty)]).unwrap();
+    let row = db.query_row("SELECT i, typeof(s), s, typeof(b), b FROM t", &none()).unwrap();
+    assert!(row.opt_int(0).unwrap().is_none());
+    assert_eq!(row.text(1).unwrap(), "text".to_string());
+    assert_eq!(row.text(2).unwrap(), "".to_string());
+    assert_eq!(row.text(3).unwrap(), "blob".to_string());
+    assert_eq!(row.blob(4).unwrap().len(), 0);
+    db.close().unwrap();
+}
+
+#[test]
+fn wrong_types_and_ranges() {
+    let db = open_in_memory().unwrap();
+    let row = db.query_row("SELECT 'a' AS s, 2 AS i, 2.5 AS f, NULL AS n, CAST(x'ff' AS TEXT) AS bad", &none());
+    assert_eq!(row.unwrap_err().code, 20);
+    let row = db.query_row("SELECT 'a' AS s, 2 AS i, 2.5 AS f, NULL AS n", &none()).unwrap();
+    assert_eq!(row.int(0).unwrap_err().code, 20);
+    assert_eq!(row.int(2).unwrap_err().code, 20);
+    assert_eq!(row.int(3).unwrap_err().code, 20);
+    assert_eq!(row.text(1).unwrap_err().message, "column 1 'i' is integer, not text".to_string());
+    assert_eq!(row.blob(0).unwrap_err().code, 20);
+    assert!(row.float(1).unwrap() == 2.0);
+    assert_eq!(row.int(9).unwrap_err().code, 25);
+    assert_eq!(row.index("zz").unwrap_err().code, 25);
+    db.close().unwrap();
+}
+
+#[test]
+fn bad_statements() {
+    let db = open_in_memory().unwrap();
+    table(&db);
+    let e = db.execute("SELEC 1", &none()).unwrap_err();
+    assert_eq!(e.code, 1);
+    assert!(e.message.contains("syntax error"));
+    assert_eq!(db.execute("SELECT ?", &none()).unwrap_err().code, 25);
+    assert_eq!(db.execute("DELETE FROM t", &one(Value::Int(1))).unwrap_err().code, 25);
+    assert_eq!(db.execute("SELECT 1", &none()).unwrap_err().code, 21);
+    assert_eq!(db.execute("DELETE FROM t; DELETE FROM t", &none()).unwrap_err().code, 21);
+    assert_eq!(db.execute("  ", &none()).unwrap_err().code, 21);
+    assert_eq!(db.execute("DELETE FROM t; -- done", &none()).unwrap(), 0);
+    db.execute("INSERT INTO t (i) VALUES (1)", &none()).unwrap();
+    let e = db.execute("INSERT INTO t (i) VALUES (1)", &none()).unwrap_err();
+    assert!(e.is_constraint());
+    assert_eq!(e.extended, 2067);
+    assert!(db.query_row("SELECT 1 FROM t WHERE i = 2", &none()).unwrap_err().is_no_rows());
+    assert!(db.query_optional("SELECT 1 FROM t WHERE i = 2", &none()).unwrap().is_none());
+    assert!(db.exists("SELECT 1 FROM t WHERE i = ?", &one(Value::Int(1))).unwrap());
+    assert!(db.execute_batch("INSERT INTO t (i) VALUES (2); nonsense;").is_err());
+    assert_eq!(count(&db), 2);
+    db.close().unwrap();
+}
+
+#[test]
+fn missing_file_and_flags() {
+    let path = temp("missing");
+    assert_eq!(open_read_only(path.as_str()).unwrap_err().code, 14);
+    assert!(!std::fs::exists(path.as_str()));
+    let db = open(path.as_str()).unwrap();
+    table(&db);
+    db.close().unwrap();
+    let ro = open_read_only(path.as_str()).unwrap();
+    let e = ro.execute("INSERT INTO t (i) VALUES (1)", &none()).unwrap_err();
+    assert_eq!(e.code, 8);
+    assert_eq!(count(&ro), 0);
+    ro.close().unwrap();
+    let uri = format!("file:{}?mode=ro", path);
+    let by_uri = open_with_flags(uri.as_str(), OPEN_READ_WRITE + OPEN_URI + OPEN_NO_MUTEX).unwrap();
+    assert_eq!(by_uri.execute("DELETE FROM t", &none()).unwrap_err().code, 8);
+    by_uri.close().unwrap();
+    wipe(path.as_str());
+}
+
+#[test]
+fn closed_and_released() {
+    let db = open_in_memory().unwrap();
+    let st = db.prepare("SELECT 1").unwrap();
+    st.release().unwrap();
+    assert_eq!(st.step().unwrap_err().code, 21);
+    assert_eq!(st.column(0).unwrap_err().code, 21);
+    let left = db.prepare("SELECT 1").unwrap();
+    db.close().unwrap();
+    assert_eq!(left.step().unwrap_err().code, 21);
+    assert_eq!(db.execute("SELECT 1", &none()).unwrap_err().code, 21);
+    assert_eq!(db.close().unwrap_err().code, 21);
+}
+
+#[test]
+fn locked_database() {
+    let path = temp("locked");
+    let first = open(path.as_str()).unwrap();
+    table(&first);
+    let second = open(path.as_str()).unwrap();
+    second.busy_timeout(50).unwrap();
+    let held: Transaction = first.begin_immediate().unwrap();
+    let e = second.execute("INSERT INTO t (i) VALUES (1)", &none()).unwrap_err();
+    assert!(e.is_busy());
+    match second.begin_immediate() {
+        Ok(t) => {
+            let _ = rollback(t);
+            assert!(false);
+        }
+        Err(e) => assert!(e.is_busy()),
+    }
+    rollback(held).unwrap();
+    assert_eq!(second.execute("INSERT INTO t (i) VALUES (1)", &none()).unwrap(), 1);
+    first.close().unwrap();
+    second.close().unwrap();
+    wipe(path.as_str());
+}
+
+#[test]
+fn failed_commit_rolls_back() {
+    let path = temp("commit");
+    let writer = open(path.as_str()).unwrap();
+    table(&writer);
+    writer.busy_timeout(50).unwrap();
+    let reader = open(path.as_str()).unwrap();
+    let read: Transaction = reader.begin().unwrap();
+    assert_eq!(count(&reader), 0);
+    let write: Transaction = writer.begin().unwrap();
+    writer.execute("INSERT INTO t (i) VALUES (1)", &none()).unwrap();
+    assert!(commit(write).unwrap_err().is_busy());
+    assert!(writer.is_autocommit());
+    commit(read).unwrap();
+    assert_eq!(count(&writer), 0);
+    writer.close().unwrap();
+    reader.close().unwrap();
+    wipe(path.as_str());
+}
+
+fn put_two(db: &Db, second: i64) -> Result<(), Error> {
+    let t: Transaction = db.begin_immediate()?;
+    let a = db.execute("INSERT INTO t (i) VALUES (1)", &none());
+    let b = db.execute("INSERT INTO t (i) VALUES (?)", &one(Value::Int(second)));
+    if a.is_err() || b.is_err() {
+        rollback(t)?;
+        return Err(Error { code: 19, extended: 19, message: "undone".to_string() });
+    }
+    commit(t)
+}
+
+#[test]
+fn transactions() {
+    let db = open_in_memory().unwrap();
+    table(&db);
+    assert!(put_two(&db, 1).is_err());
+    assert_eq!(count(&db), 0);
+    put_two(&db, 2).unwrap();
+    assert_eq!(count(&db), 2);
+    let open_one: Transaction = db.begin().unwrap();
+    assert!(!db.is_autocommit());
+    match db.begin() {
+        Ok(second) => { rollback(second).unwrap(); assert!(false); }
+        Err(e) => assert_eq!(e.code, 1),
+    }
+    db.execute("DELETE FROM t", &none()).unwrap();
+    rollback(open_one).unwrap();
+    assert_eq!(count(&db), 2);
+    db.close().unwrap();
+}
+
+#[test]
+fn close_rolls_back() {
+    let path = temp("close");
+    let db = open(path.as_str()).unwrap();
+    table(&db);
+    let t: Transaction = db.begin().unwrap();
+    db.execute("INSERT INTO t (i) VALUES (1)", &none()).unwrap();
+    db.close().unwrap();
+    assert_eq!(rollback(t).unwrap_err().code, 21);
+    let again = open(path.as_str()).unwrap();
+    assert_eq!(count(&again), 0);
+    again.close().unwrap();
+    wipe(path.as_str());
+}
+
+#[test]
+fn pragmas() {
+    let path = temp("pragma");
+    let db = open(path.as_str()).unwrap();
+    db.set_pragma("journal_mode", &text("WAL")).unwrap();
+    let mode = db.query_row("PRAGMA journal_mode", &none()).unwrap();
+    assert_eq!(mode.text(0).unwrap(), "wal".to_string());
+    db.set_pragma("user_version", &Value::Int(17)).unwrap();
+    match db.pragma("user_version").unwrap() {
+        Value::Int(n) => assert_eq!(n, 17),
+        _ => assert!(false),
+    }
+    assert_eq!(db.set_pragma("user_version", &text("1; DROP TABLE t")).unwrap_err().code, 21);
+    assert_eq!(db.set_pragma("a b", &Value::Int(1)).unwrap_err().code, 21);
+    assert!(db.pragma("x;y").is_err());
+    db.close().unwrap();
+    wipe(path.as_str());
+}
+
+#[test]
+fn cached_statements() {
+    let db = open_in_memory().unwrap();
+    table(&db);
+    let mut i: i64 = 0;
+    while i < 200 {
+        let st = db.prepare_cached("INSERT INTO t (i) VALUES (?)").unwrap();
+        st.execute(&one(Value::Int(i))).unwrap();
+        st.release().unwrap();
+        let other = db.prepare_cached(format!("SELECT {}", i).as_str()).unwrap();
+        assert!(other.step().unwrap());
+        other.release().unwrap();
+        i += 1;
+    }
+    let a = db.prepare_cached("SELECT i FROM t WHERE i < 2 ORDER BY i").unwrap();
+    let b = db.prepare_cached("SELECT i FROM t WHERE i < 2 ORDER BY i").unwrap();
+    assert!(a.step().unwrap());
+    assert!(b.step().unwrap());
+    assert!(a.step().unwrap());
+    assert_eq!(a.row().unwrap().int(0).unwrap(), 1);
+    assert_eq!(b.row().unwrap().int(0).unwrap(), 0);
+    assert_eq!(a.column_name(0).unwrap(), "i".to_string());
+    a.release().unwrap();
+    b.release().unwrap();
+    assert_eq!(db.query("SELECT i FROM t WHERE i >= ?", &one(Value::Int(190))).unwrap().len(), 10);
+    db.close().unwrap();
+}
+
+#[test]
+fn large_blob() {
+    let path = temp("large");
+    let db = open(path.as_str()).unwrap();
+    table(&db);
+    let size: usize = 20000000;
+    let mut big: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < size {
+        big.push((i % 251) as u8);
+        i += 1;
+    }
+    db.execute("INSERT INTO t (b) VALUES (?)", &one(Value::Blob(big))).unwrap();
+    let got = db.query_row("SELECT b FROM t", &none()).unwrap().blob(0).unwrap();
+    assert_eq!(got.len(), size);
+    let mut k: usize = 0;
+    let mut wrong: usize = 0;
+    while k < size {
+        if got[k] != (k % 251) as u8 {
+            wrong += 1;
+        }
+        k += 1;
+    }
+    assert_eq!(wrong, 0);
+    db.close().unwrap();
+    wipe(path.as_str());
+}
+
+#[test]
+fn a_released_cached_statement_is_gone() {
+    let db = open_in_memory().unwrap();
+    let a = db.prepare_cached("SELECT 5").unwrap();
+    a.release().unwrap();
+    assert_eq!(a.step().unwrap_err().code, 21);
+    let b = db.prepare_cached("SELECT 5").unwrap();
+    assert!(b.step().unwrap());
+    assert_eq!(a.release().unwrap_err().code, 21);
+    assert_eq!(a.reset().unwrap_err().code, 21);
+    assert_eq!(b.row().unwrap().int(0).unwrap(), 5);
+    b.release().unwrap();
+    db.close().unwrap();
+}
+
+fn hammer(h: i64) -> i64 {
+    let db = Db { h: h };
+    let mut good: i64 = 0;
+    let mut i: i64 = 0;
+    while i < 2000 {
+        match db.prepare_cached(format!("SELECT {}, 'some text'", i % 90).as_str()) {
+            Ok(st) => {
+                if let Ok(rows) = st.query(&none()) {
+                    if rows.len() == 1 {
+                        good += 1;
+                    }
+                }
+                let _ = st.release();
+            }
+            Err(_) => {}
+        }
+        i += 1;
+    }
+    good
+}
+
+#[test]
+fn threads_on_one_connection() {
+    let db = open_in_memory().unwrap();
+    let a = std::thread::spawn(hammer, db.h);
+    let b = std::thread::spawn(hammer, db.h);
+    let mine = hammer(db.h);
+    assert_eq!(std::thread::join(a) + std::thread::join(b) + mine, 6000);
+    let c = std::thread::spawn(hammer, db.h);
+    let d = std::thread::spawn(hammer, db.h);
+    std::time::sleep_ms(2);
+    db.close().unwrap();
+    let late = std::thread::join(c) + std::thread::join(d);
+    assert!(late <= 4000);
+}
+
+#[test]
+fn parameters_by_name() {
+    let db = open_in_memory().unwrap();
+    table(&db);
+    let sql = "INSERT INTO t (i, s) VALUES (:i, @s)";
+    assert_eq!(db.execute_named(sql, &vec![named("@s", text("x")), named(":i", Value::Int(4))]).unwrap(), 1);
+    let rows = db.query_named("SELECT s FROM t WHERE i = :i OR i = :i + 1", &vec![named(":i", Value::Int(4))]).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].text(0).unwrap(), "x".to_string());
+    assert!(db.execute_named(sql, &vec![named("@s", text("x"))]).is_err());
+    assert!(db.execute_named(sql, &vec![named("@s", text("x")), named(":no", Value::Null)]).is_err());
+    assert!(db.execute_named(sql, &vec![named("@s", text("x")), named("@s\0z", Value::Null)]).is_err());
+    assert!(db.execute_named(sql, &vec![named("@s", text("x")), named("@s", Value::Null)]).is_err());
+    assert_eq!(count(&db), 1);
+    db.close().unwrap();
+}

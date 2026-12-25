@@ -1,0 +1,348 @@
+//! HTTP/1.1 on one connection: a request goes out, the head of the answer is read, and then its body piece by piece.
+//! The connection is not used again.
+use crate::error::{connecting, fault, timed_out, Cause, Error, Kind};
+use crate::header::{HeaderMap, HeaderName, HeaderValue};
+use crate::proxy::Proxy;
+
+extern "C" {
+    // c/transport.c
+    #[axiom]
+    fn clk_rq_now() -> i64;
+    #[axiom]
+    fn clk_rq_open(to: &str, port: i64, tls: bool, host: &str, roots: &Vec<u8>, proxy: &str, proxy_port: i64, proxy_user: &str, proxy_password: &str, end: i64, domain: &mut i64, code: &mut i64, why: &mut String) -> i64;
+    #[axiom]
+    fn clk_rq_send(handle: i64, bytes: &Vec<u8>);
+    #[axiom]
+    fn clk_rq_read(handle: i64, most: i64, end: i64, out: &mut Vec<u8>, domain: &mut i64, code: &mut i64, why: &mut String) -> i64;
+    #[axiom]
+    fn clk_rq_tls(handle: i64, suite: bool) -> i64;
+    #[axiom]
+    fn clk_rq_close(handle: i64);
+}
+
+const TIMEOUT: i64 = -1;
+const STOPPED: i64 = -3;
+const BY_SYSTEM: i64 = 1;
+const BY_DNS: i64 = 2;
+const BY_CERTIFICATE: i64 = 4;
+
+const PIECE: i64 = 65536;
+/// Limits of hyper, or near them.
+const MOST_HEAD: usize = 409600;
+const MOST_HEADERS: usize = 100;
+const MOST_LINE: usize = 16384;
+
+/// Milliseconds of a clock that only goes forward; -1 stands for "no end".
+pub(crate) fn now() -> i64 { unsafe { clk_rq_now() } }
+
+pub(crate) fn sooner(a: i64, b: i64) -> i64 { if a < 0 { b } else if b < 0 || a < b { a } else { b } }
+
+/// Where the body ends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Framing { Length(u64), Chunked, UntilClose }
+
+pub(crate) struct Wire {
+    handle: i64,
+    end: i64,
+    held: Vec<u8>,
+    at: usize,
+    framing: Framing,
+    left: u64,
+    first: bool,
+}
+
+impl Drop for Wire {
+    pub fn drop(&mut self) { self.close(); }
+}
+
+pub(crate) struct Head {
+    pub(crate) status: u16,
+    pub(crate) headers: HeaderMap,
+}
+
+pub(crate) struct Target {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) tls: bool,
+    /// Addresses to use for the host; none asks the system.
+    pub(crate) pinned: Vec<String>,
+    pub(crate) roots: Vec<u8>,
+    pub(crate) proxy: Option<Proxy>,
+}
+
+fn why_not(domain: i64, code: i64, why: &str) -> Cause {
+    if domain == BY_SYSTEM {
+        Cause::over("tcp connect error", Cause::of_io(std::io::Error::from_raw_os_error(code as i32)))
+    } else if domain == BY_DNS {
+        Cause::over("dns error", Cause::new("failed to lookup address information: nodename nor servname provided, or not known"))
+    } else if domain == BY_CERTIFICATE {
+        Cause::new(&format!("invalid peer certificate: {}", why))
+    } else {
+        Cause::new(&format!("tls error: {}", why))
+    }
+}
+
+/// `connect_end` is for the connection alone and `end` for everything.
+pub(crate) fn open(target: &Target, connect_end: i64, end: i64) -> Result<Wire, Error> {
+    let stop = sooner(connect_end, end);
+    let mut places = target.pinned.clone();
+    if places.is_empty() || target.proxy.is_some() {
+        places = vec![target.host.clone()];
+    }
+    let mut proxy = Proxy { host: String::new(), port: 0, user: String::new(), password: String::new() };
+    let mut port = target.port;
+    if let Some(p) = &target.proxy {
+        if target.tls {
+            proxy = p.clone();
+        } else {
+            places = vec![p.host.clone()];
+            port = p.port;
+        }
+    }
+    let mut last: Option<Error> = None;
+    let count = places.len();
+    for i in 0..count {
+        // An address that does not answer leaves its share of the time to those after it.
+        let mut until = stop;
+        if stop >= 0 && i + 1 < count {
+            let left = stop - now();
+            until = now() + left / ((count - i) as i64);
+        }
+        let mut domain: i64 = 0;
+        let mut code: i64 = 0;
+        let mut why = String::new();
+        let handle = unsafe {
+            clk_rq_open(&places[i], port as i64, target.tls, &target.host, &target.roots, &proxy.host, proxy.port as i64, &proxy.user, &proxy.password, until, &mut domain, &mut code, &mut why)
+        };
+        if handle > 0 {
+            return Ok(Wire { handle: handle, end: end, held: Vec::new(), at: 0, framing: Framing::Length(0), left: 0, first: true });
+        }
+        if handle == STOPPED {
+            return Err(fault(Kind::Request, Cause::new("operation was canceled")));
+        }
+        last = Some(if handle == TIMEOUT {
+            // As in the crate, the limit for everything is no fault of the connection.
+            timed_out(Kind::Request, end < 0 || now() + 2 < end)
+        } else {
+            connecting(why_not(domain, code, &why))
+        });
+    }
+    match last {
+        Some(error) => Err(error),
+        None => Err(connecting(Cause::new("no address"))),
+    }
+}
+
+fn decimal(text: &str) -> Option<u64> { if text.is_empty() || !text.chars().all(|c| c.is_ascii_digit()) { None } else { text.parse::<u64>().ok() } }
+
+fn trimmed(line: &[u8]) -> Vec<u8> {
+    let mut from: usize = 0;
+    let mut to = line.len();
+    while from < to && (line[from] == 32 || line[from] == 9) {
+        from += 1;
+    }
+    while to > from && (line[to - 1] == 32 || line[to - 1] == 9) {
+        to -= 1;
+    }
+    line[from..to].to_vec()
+}
+
+impl Wire {
+    fn close(&mut self) {
+        if self.handle > 0 {
+            unsafe { clk_rq_close(self.handle) };
+            self.handle = 0;
+        }
+    }
+
+    pub(crate) fn send(&mut self, bytes: &Vec<u8>) { unsafe { clk_rq_send(self.handle, bytes) } }
+    pub(crate) fn tls(&self) -> (i64, i64) { unsafe { (clk_rq_tls(self.handle, false), clk_rq_tls(self.handle, true)) } }
+
+    /// More bytes at the end of `held`; false where the server has closed.
+    fn more(&mut self, kind: Kind) -> Result<bool, Error> {
+        if self.at > 0 {
+            self.held = self.held[self.at..].to_vec();
+            self.at = 0;
+        }
+        let mut domain: i64 = 0;
+        let mut code: i64 = 0;
+        let mut why = String::new();
+        let got = unsafe { clk_rq_read(self.handle, PIECE, self.end, &mut self.held, &mut domain, &mut code, &mut why) };
+        if got >= 0 {
+            return Ok(got > 0);
+        }
+        if got == TIMEOUT {
+            return Err(timed_out(kind, false));
+        }
+        if got == STOPPED {
+            return Err(fault(kind, Cause::new("operation was canceled")));
+        }
+        let cause = if domain == BY_SYSTEM { Cause::of_io(std::io::Error::from_raw_os_error(code as i32)) } else { Cause::new(&why) };
+        Err(fault(kind, Cause::over("connection error", cause)))
+    }
+
+    fn closed_early(kind: Kind) -> Error { fault(kind, Cause::new("connection closed before message completed")) }
+
+    /// The next line without its end.
+    fn line(&mut self, kind: Kind, most: usize) -> Result<Vec<u8>, Error> {
+        let mut seen: usize = 0;
+        loop {
+            while self.at + seen < self.held.len() {
+                if self.held[self.at + seen] == 10 {
+                    let mut to = self.at + seen;
+                    let from = self.at;
+                    self.at = to + 1;
+                    if to > from && self.held[to - 1] == 13 {
+                        to -= 1;
+                    }
+                    return Ok(self.held[from..to].to_vec());
+                }
+                seen += 1;
+                if seen > most {
+                    return Err(fault(kind, Cause::new("message head is too large")));
+                }
+            }
+            if !self.more(kind)? {
+                return Err(Wire::closed_early(kind));
+            }
+        }
+    }
+
+    fn bad(what: &str) -> Error { fault(Kind::Request, Cause::new(what)) }
+
+    /// The first answer that is not an interim one (1xx).
+    pub(crate) fn head(&mut self, asked_head: bool) -> Result<Head, Error> {
+        loop {
+            let first = String::from_utf8_lossy(&self.line(Kind::Request, MOST_LINE)?).to_string();
+            if !first.starts_with("HTTP/1.1 ") && !first.starts_with("HTTP/1.0 ") {
+                return Err(Wire::bad("invalid HTTP version parsed"));
+            }
+            let code = first[9..].split(" ").next().unwrap_or("").to_string();
+            let status = match decimal(&code) {
+                Some(n) => if code.len() == 3 && n >= 100 { n as u16 } else { return Err(Wire::bad("invalid HTTP status-code parsed")) },
+                None => return Err(Wire::bad("invalid HTTP status-code parsed")),
+            };
+            let mut headers = HeaderMap::new();
+            let mut size: usize = 0;
+            loop {
+                let line = self.line(Kind::Request, MOST_HEAD)?;
+                if line.is_empty() {
+                    break;
+                }
+                size += line.len();
+                if size > MOST_HEAD || headers.len() >= MOST_HEADERS {
+                    return Err(Wire::bad("message head is too large"));
+                }
+                let mut colon: usize = 0;
+                while colon < line.len() && line[colon] != b':' {
+                    colon += 1;
+                }
+                // A space before the colon, or a line that goes on from the one before, is refused as well.
+                if colon == line.len() {
+                    return Err(Wire::bad("invalid HTTP header parsed"));
+                }
+                match (HeaderName::from_bytes(&line[..colon]), HeaderValue::from_bytes(&trimmed(&line[colon + 1..]))) {
+                    (Ok(name), Ok(value)) => { headers.append(name, value); }
+                    _ => return Err(Wire::bad("invalid HTTP header parsed")),
+                }
+            }
+            if status < 200 && status != 101 {
+                continue;
+            }
+            self.framing = if asked_head || status < 200 || status == 204 || status == 304 { Framing::Length(0) } else { Wire::framing_of(&headers)? };
+            if let Framing::Length(n) = self.framing {
+                self.left = n;
+                if n == 0 {
+                    self.close();
+                }
+            }
+            return Ok(Head { status: status, headers: headers });
+        }
+    }
+
+    fn framing_of(headers: &HeaderMap) -> Result<Framing, Error> {
+        let codings = headers.get_all("transfer-encoding");
+        if !codings.is_empty() {
+            let last = codings[codings.len() - 1].to_str().unwrap_or("").to_ascii_lowercase();
+            return Ok(if last.split(",").last().unwrap_or("").trim() == "chunked" { Framing::Chunked } else { Framing::UntilClose });
+        }
+        // The same length more than once is one length; two different ones could hide a second answer.
+        let mut length: Option<u64> = None;
+        for value in headers.get_all("content-length") {
+            for part in value.to_str().unwrap_or("?").split(",") {
+                match decimal(part.trim()) {
+                    Some(n) => {
+                        if length.is_some_and(|l| l != n) {
+                            return Err(Wire::bad("invalid content-length parsed"));
+                        }
+                        length = Some(n);
+                    }
+                    None => return Err(Wire::bad("invalid content-length parsed")),
+                }
+            }
+        }
+        Ok(match length { Some(n) => Framing::Length(n), None => Framing::UntilClose })
+    }
+
+    pub(crate) fn framing(&self) -> Framing { self.framing }
+
+    fn take(&mut self, most: u64) -> Vec<u8> {
+        let there = self.held.len() - self.at;
+        let n = if (there as u64) < most { there } else { most as usize };
+        let out = if self.at == 0 && n == self.held.len() { std::mem::take(&mut self.held) } else { self.held[self.at..self.at + n].to_vec() };
+        self.at = if self.held.is_empty() { 0 } else { self.at + n };
+        out
+    }
+
+    /// The size line of the next chunk, and the line end after the one before it.
+    fn chunk_size(&mut self) -> Result<u64, Error> {
+        if !self.first && !self.line(Kind::Body, 2)?.is_empty() {
+            return Err(fault(Kind::Body, Cause::new("invalid chunk")));
+        }
+        self.first = false;
+        let line = String::from_utf8_lossy(&self.line(Kind::Body, MOST_LINE)?).to_string();
+        let digits = line.split(";").next().unwrap_or("").trim().to_string();
+        if digits.is_empty() || digits.len() > 15 || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(fault(Kind::Body, Cause::new("invalid chunk size")));
+        }
+        let mut n: u64 = 0;
+        for c in digits.chars() {
+            n = n * 16 + c.to_digit(16).unwrap_or(0) as u64;
+        }
+        Ok(n)
+    }
+
+    /// The next piece of the body, or None at its end. A body that is cut off is an error.
+    pub(crate) fn piece(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        if self.handle == 0 {
+            return Ok(None);
+        }
+        if self.framing == Framing::Chunked && self.left == 0 {
+            self.left = self.chunk_size()?;
+            if self.left == 0 {
+                let mut lines: usize = 0;
+                while !self.line(Kind::Body, MOST_LINE)?.is_empty() {
+                    lines += 1;
+                    if lines > MOST_HEADERS {
+                        return Err(fault(Kind::Body, Cause::new("too many trailers")));
+                    }
+                }
+                self.close();
+                return Ok(None);
+            }
+        }
+        if self.at == self.held.len() && !self.more(Kind::Body)? {
+            self.close();
+            return if self.framing == Framing::UntilClose { Ok(None) } else { Err(Wire::closed_early(Kind::Body)) };
+        }
+        if self.framing == Framing::UntilClose {
+            return Ok(Some(self.take(u64::MAX)));
+        }
+        let out = self.take(self.left);
+        self.left -= out.len() as u64;
+        if self.left == 0 && self.framing != Framing::Chunked {
+            self.close();
+        }
+        Ok(Some(out))
+    }
+}

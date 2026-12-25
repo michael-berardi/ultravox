@@ -1,0 +1,105 @@
+//! Proxies from the environment, by the rules of the crate: HTTPS_PROXY, HTTP_PROXY, ALL_PROXY and NO_PROXY, or in small letters.
+use crate::url::{percent_decoded, Url};
+
+extern "C" {
+    // c/transport.c: the bytes of an IPv4 or IPv6 address
+    #[axiom]
+    fn clk_rq_address(text: &str, out: &mut Vec<u8>) -> bool;
+}
+
+#[derive(Clone)]
+pub(crate) struct Proxy {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) user: String,
+    pub(crate) password: String,
+}
+
+fn first_of(names: [&str; 2]) -> String {
+    for name in names {
+        if let Ok(value) = std::env::var(name) {
+            return value;
+        }
+    }
+    String::new()
+}
+
+fn text_of(escaped: &str) -> String { String::from_utf8_lossy(&percent_decoded(escaped)).to_string() }
+
+pub fn bytes_of(text: &str) -> Option<Vec<u8>> {
+    let mut bytes: Vec<u8> = Vec::new();
+    if unsafe { clk_rq_address(text, &mut bytes) } { Some(bytes) } else { None }
+}
+
+/// Whether an entry of NO_PROXY, a name, an address or a network, is about `host`.
+fn covers(entry: &str, host: &str) -> bool {
+    if entry.is_empty() {
+        return false;
+    }
+    if entry == "*" {
+        return true;
+    }
+    if let Some(address) = bytes_of(host) {
+        let (net, bits) = match entry.split_once("/") {
+            Some((net, bits)) => (net.to_string(), bits.parse::<usize>().ok()),
+            None => (entry.to_string(), Some(128)),
+        };
+        return match (bytes_of(&net), bits) {
+            (Some(net), Some(bits)) => {
+                if net.len() != address.len() {
+                    return false;
+                }
+                let mut same: usize = 0;
+                while same < bits && same < net.len() * 8 {
+                    let mask: u8 = 128u8 >> (same % 8);
+                    if (net[same / 8] & mask) != (address[same / 8] & mask) {
+                        return false;
+                    }
+                    same += 1;
+                }
+                true
+            }
+            _ => false,
+        };
+    }
+    let name = entry.to_ascii_lowercase();
+    let bare = name.strip_prefix(".").unwrap_or(&name).to_string();
+    host == bare || host.ends_with(&format!(".{}", bare))
+}
+
+/// The proxy for `url`. `Err` names one that this package cannot use, instead of going around it without a word.
+pub(crate) fn from_environment(url: &Url) -> Result<Option<Proxy>, String> {
+    let mut setting = String::new();
+    if url.scheme() == "https" {
+        setting = first_of(["HTTPS_PROXY", "https_proxy"]);
+    } else if std::env::var("REQUEST_METHOD").is_err() {
+        // In a CGI program HTTP_PROXY is a header of the visitor.
+        setting = first_of(["HTTP_PROXY", "http_proxy"]);
+    }
+    if setting.is_empty() {
+        setting = first_of(["ALL_PROXY", "all_proxy"]);
+    }
+    if setting.is_empty() {
+        return Ok(None);
+    }
+    let host = url.host_str().unwrap_or("").trim_matches(['[', ']']).to_string();
+    for entry in first_of(["NO_PROXY", "no_proxy"]).split(",") {
+        if covers(entry.trim(), &host) {
+            return Ok(None);
+        }
+    }
+    let full = if setting.contains("://") { setting } else { format!("http://{}", setting) };
+    let at = match Url::parse(&full) {
+        Ok(at) => at,
+        Err(_) => return Err("the proxy setting is not a URL".to_string()),
+    };
+    if at.scheme() != "http" {
+        return Err(format!("proxies with {}:// are not supported", at.scheme()));
+    }
+    Ok(Some(Proxy {
+        host: at.host_str().unwrap_or("").trim_matches(['[', ']']).to_string(),
+        port: at.port_or_known_default().unwrap_or(80),
+        user: text_of(at.username()),
+        password: text_of(at.password().unwrap_or("")),
+    }))
+}

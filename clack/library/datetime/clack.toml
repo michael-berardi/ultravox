@@ -1,0 +1,10 @@
+[package]
+name = "datetime"
+version = "1.0.0"
+description = "Calendar time: local and UTC, RFC 3339, format and parse, durations, daylight saving."
+license = "Apache-2.0"
+
+[build]
+c_sources = ["c/datetime.c"]
+
+[dependencies]

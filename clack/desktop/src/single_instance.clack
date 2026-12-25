@@ -1,0 +1,11 @@
+/// `[app] single_instance` in bezel.toml does the work and shows the window. This is told about it too.
+pub struct Plugin {
+    pub hooks: Vec<Box<dyn Fn(&crate::AppHandle, Vec<String>, String)>>,
+}
+pub fn init(f: impl Fn(&crate::AppHandle, Vec<String>, String) + 'static) -> Plugin {
+    let mut plugin = Plugin {
+        hooks: Vec::new()
+    };
+    plugin.hooks.push(Box::new(f));
+    plugin
+}

@@ -1,0 +1,103 @@
+//! `from_str`, `to_string` and `to_string_pretty` of the toml crate. A `None` is left out, as there.
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::Value;
+
+mod pretty;
+
+pub mod de {
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct Error { pub text: String }
+    impl std::fmt::Display for Error {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.text) }
+    }
+    impl std::error::Error for Error {}
+}
+pub mod ser {
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct Error { pub text: String }
+    impl std::fmt::Display for Error {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.text) }
+    }
+    impl std::error::Error for Error {}
+}
+
+/// TOML has no null.
+fn without_nulls(value: Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut kept = serde_json::Map::new();
+            for (key, inner) in map {
+                if !inner.is_null() { kept.insert(key, without_nulls(inner)); }
+            }
+            Value::Object(kept)
+        }
+        Value::Array(list) => Value::Array(list.into_iter().map(|inner| without_nulls(inner)).collect()),
+        other => other,
+    }
+}
+
+pub fn from_str<T: DeserializeOwned>(text: &str) -> Result<T, de::Error> {
+    let json = match toml_text::parse(text) {
+        Ok(json) => json.stringify(),
+        Err(why) => return Err(de::Error { text: why }),
+    };
+    match serde_json::from_str::<T>(&json) {
+        Ok(value) => Ok(value),
+        Err(why) => Err(de::Error { text: why.to_string() }),
+    }
+}
+
+pub fn to_string<T: Serialize>(value: &T) -> Result<String, ser::Error> {
+    let json = match serde_json::to_value(value) {
+        Ok(json) => without_nulls(json).to_string(),
+        Err(why) => return Err(ser::Error { text: why.to_string() }),
+    };
+    match toml_text::write_text(&json) {
+        Ok(text) => Ok(text),
+        Err(why) => Err(ser::Error { text: why }),
+    }
+}
+pub fn to_string_pretty<T: Serialize>(value: &T) -> Result<String, ser::Error> {
+    let json = match serde_json::to_string(value) {
+        Ok(json) => json,
+        Err(why) => return Err(ser::Error { text: why.to_string() }),
+    };
+    match pretty::write(&json) {
+        Ok(text) => Ok(text),
+        Err(why) => Err(ser::Error { text: why }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::Deserialize;
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    struct Row { name: String, size: Option<u32>, rate: f64, tags: Vec<String> }
+
+    #[test]
+    fn round_trip_leaves_out_none() {
+        let row = Row { name: "a \"b\"\nc é".to_string(), size: None, rate: 0.0, tags: vec!["x".to_string()] };
+        let text = to_string_pretty(&row).unwrap();
+        assert!(!text.contains("size"));
+        assert!(text.contains("rate = 0.0"));
+        let back: Row = from_str(&text).unwrap();
+        assert_eq!(back, row);
+        assert!(from_str::<Row>("name = ").is_err());
+        assert!(from_str::<Row>("name = 3").is_err());
+    }
+
+    #[derive(Serialize)]
+    struct In { b: i64, a: String }
+    #[derive(Serialize)]
+    struct T { z: u32, s1: String, s2: String, s3: String, s4: String, s5: String, s6: String, s7: String, s8: String, s9: String, none: Option<u32>, f: f64, g: f64, big: f64, e: Vec<String>, one: Vec<String>, two: Vec<String>, nums: Vec<u32>, ok: bool, inner: In, last: u8 }
+    /// The same struct through toml 0.8.2 in Rust.
+    #[test]
+    fn pretty_is_what_the_toml_crate_writes() {
+        let s = |x: &str| x.to_string();
+        let t = T { z: 1, s1: s("a = b, c\nd\n"), s2: s("it's \"quoted\""), s3: s("C:\\dir\\x"), s4: s("tab\there"), s5: s("say \"hi\"\nand \\ back"), s6: s("bell\u{7} é 東\u{7f}\r"), s7: s("'q' \\"), s8: s("'''\\\nx"), s9: s("ends\\'"), none: None, f: 0.0, g: 0.6, big: 1e21, e: vec![], one: vec![s("x")], two: vec![s("x"), s("y\nz")], nums: vec![1, 2, 3], ok: true, inner: In { b: 2, a: s("\n") }, last: 9 };
+        assert_eq!(to_string_pretty(&t).unwrap(), "z = 1\ns1 = \"\"\"\na = b, c\nd\n\"\"\"\ns2 = \"it's \\\"quoted\\\"\"\ns3 = 'C:\\dir\\x'\ns4 = \"tab\\there\"\ns5 = '''\nsay \"hi\"\nand \\ back'''\ns6 = \"bell\\u0007 é 東\\u007F\\r\"\ns7 = ''''q' \\'''\ns8 = \"\"\"\n'''\\\\\nx\"\"\"\ns9 = \"ends\\\\'\"\nf = 0.0\ng = 0.6\nbig = 1000000000000000000000.0\ne = []\none = [\"x\"]\ntwo = [\n    \"x\",\n    \"\"\"\ny\nz\"\"\",\n]\nnums = [\n    1,\n    2,\n    3,\n]\nok = true\nlast = 9\n\n[inner]\nb = 2\na = \"\"\"\n\n\"\"\"\n");
+    }
+}

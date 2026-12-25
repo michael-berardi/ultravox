@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Exercises Scripts/export-open-source.sh on a temporary destination: expected
-# exclusions, Cargo feature stripping, @pro alias hard-wiring, non-empty
+# exclusions, feature stripping, @pro alias hard-wiring, non-empty
 # destination refusal, manifest handling, and every leak-gate failure class.
 set -euo pipefail
 
@@ -22,23 +22,23 @@ bash "$EXPORT" "$DEST" >/dev/null
 (cd "$DEST" && pnpm test:public)
 
 # The export carries the open-source build inputs...
-for rel in README.md LICENSE package.json Cargo.toml \
-  apps/desktop/src-tauri/src/lib.rs Scripts/build-pkg.sh Scripts/verify-app.sh \
-  docs/updates.md PRIVACY.md CHANGELOG.md crates/ultravox-core/src/private_fs.rs; do
+for rel in README.md LICENSE package.json clack/app/clack.toml \
+  clack/app/src/lib.clack Scripts/build-pkg.sh Scripts/verify-app.sh \
+  docs/updates.md PRIVACY.md CHANGELOG.md clack/core/src/private_fs.clack; do
   [[ -e "$DEST/$rel" ]] || fail "missing from export: $rel"
 done
 grep -Fq '<!-- update-contract: v1 -->' "$DEST/docs/updates.md" || fail "update contract marker missing from export"
-grep -Fq 'pub async fn gated_check(' "$DEST/apps/desktop/src-tauri/src/update.rs" || fail "gated update check missing from export"
+grep -Fq 'pub async fn gated_check(' "$DEST/clack/app/src/update.clack" || fail "gated update check missing from export"
 
 # ...and nothing private.
-for rel in apps/desktop/src-tauri/src/pro apps/desktop/src/pro release \
-  Scripts/build-organization-bundle Scripts/mirror-control Scripts/publish-release.sh; do
+for rel in clack/app/src/pro clack/core/src/voice_studio.clack apps/desktop/src/pro release \
+  Scripts/build-organization-bundle Scripts/publish-release.sh; do
   [[ ! -e "$DEST/$rel" ]] || fail "excluded path leaked into export: $rel"
 done
 
-# Pro feature lines must be gone from the Cargo manifests.
-if grep -RIl --include='Cargo.toml' -e 'ultravox-pro' -e 'pro-dev-unlock' "$DEST" | grep -q .; then
-  fail "Pro feature lines remain in exported Cargo manifests"
+# Pro feature lines must be gone from the manifests.
+if grep -RIl --include='clack.toml' -e 'ultravox-pro' "$DEST" | grep -q .; then
+  fail "Pro feature lines remain in exported manifests"
 fi
 
 # The @pro alias must be hard-wired to the stub.
@@ -102,11 +102,11 @@ fi
 # Assertions over the Pro restructure: the export copies tracked files
 # (git ls-files), so each check runs only once its Pro-side counterpart is
 # tracked; the exclusion checks always hold.
-[[ ! -e "$DEST/apps/desktop/src-tauri/src/pro" ]] || fail "src-tauri pro/ leaked"
+[[ ! -e "$DEST/clack/app/src/pro" ]] || fail "backend pro/ leaked"
 [[ ! -e "$DEST/apps/desktop/src/pro" ]] || fail "frontend pro/ leaked"
 pro_checked=0
-if git -C "$ROOT_DIR" ls-files apps/desktop/src-tauri/src/pro_stub.rs | grep -q .; then
-  [[ -e "$DEST/apps/desktop/src-tauri/src/pro_stub.rs" ]] || fail "pro_stub.rs missing from export"
+if git -C "$ROOT_DIR" ls-files clack/app/src/pro_stub.clack | grep -q .; then
+  [[ -e "$DEST/clack/app/src/pro_stub.clack" ]] || fail "pro_stub.clack missing from export"
   pro_checked=1
 fi
 if git -C "$ROOT_DIR" ls-files apps/desktop/src/pro-stub | grep -q .; then

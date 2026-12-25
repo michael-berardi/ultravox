@@ -1,0 +1,260 @@
+extern "C" {
+    #[axiom]
+    fn clk_keychain_get(own_file: bool, file: &str, service: &str, account: &str, out: &mut Vec<u8>) -> i32;
+    #[axiom]
+    fn clk_keychain_set(own_file: bool, file: &str, service: &str, account: &str, secret: &Vec<u8>) -> i32;
+    #[axiom]
+    fn clk_keychain_delete(own_file: bool, file: &str, service: &str, account: &str) -> i32;
+    #[axiom]
+    fn clk_keychain_text(bytes: &Vec<u8>, out: &mut String) -> bool;
+    #[axiom]
+    fn clk_keychain_wipe(secret: &mut Vec<u8>);
+    #[axiom]
+    fn clk_keychain_message(status: i32, out: &mut String);
+}
+
+/// The system's status for "there is no such item".
+const NOT_FOUND: i32 = -25300;
+
+/// Which keychain to use. Make one with `login` or `at`.
+pub struct Keychain {
+    pub own_file: bool,
+    pub file: String,
+}
+
+/// The user's default keychain, which is where the Rust `keyring` crate keeps its items.
+pub fn login() -> Keychain {
+    Keychain {
+        own_file: false, file: String::new()
+    }
+}
+
+/// The keychain in the file at `path`, and no other. It has to exist.
+pub fn at(path: &str) -> Keychain {
+    Keychain {
+        own_file: true, file: path.to_string()
+    }
+}
+
+/// Overwrites a secret with zeros, all of its reserved memory. Call it before the value goes out of use.
+pub fn wipe(secret: &mut Vec<u8>) {
+    unsafe {
+        clk_keychain_wipe(secret)
+    };
+}
+
+fn problem(what: &str, service: &str, account: &str, status: i32) -> String {
+    let mut words = String::from("unknown error");
+    unsafe {
+        clk_keychain_message(status, &mut words)
+    };
+    format!("Keychain: cannot {} '{}' for '{}': {} (status {})", what, service, account, words, status)
+}
+
+impl Keychain {
+    /// The bytes of the item, or `None` if there is no such item.
+    pub fn get_secret(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
+        let mut out: Vec<u8> = Vec::new();
+        let status = unsafe {
+            clk_keychain_get(self.own_file, self.file.as_str(), service, account, &mut out)
+        };
+        if status == NOT_FOUND {
+            return Ok(None);
+        }
+        if status != 0 {
+            return Err(problem("read", service, account, status));
+        }
+        Ok(Some(out))
+    }
+
+    /// The item as text, or `None` if there is no such item. An item that is not UTF-8 is an error.
+    pub fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+        let found = self.get_secret(service, account)?;
+        let Some(mut bytes) = found else {
+            return Ok(None);
+        };
+        let mut text = String::new();
+        let good = unsafe {
+            clk_keychain_text(&bytes, &mut text)
+        };
+        wipe(&mut bytes);
+        if !good {
+            return Err(format!("Keychain: '{}' for '{}' is not UTF-8 text", service, account));
+        }
+        Ok(Some(text))
+    }
+
+    /// Makes the item, or replaces what it holds.
+    pub fn set_secret(&self, service: &str, account: &str, secret: &Vec<u8>) -> Result<(), String> {
+        let status = unsafe {
+            clk_keychain_set(self.own_file, self.file.as_str(), service, account, secret)
+        };
+        if status != 0 {
+            return Err(problem("save", service, account, status));
+        }
+        Ok(())
+    }
+
+    pub fn set(&self, service: &str, account: &str, password: &str) -> Result<(), String> {
+        let mut bytes: Vec<u8> = password.bytes();
+        let done = self.set_secret(service, account, &bytes);
+        wipe(&mut bytes);
+        done
+    }
+
+    /// `true` if the item was deleted, `false` if there was none.
+    pub fn delete(&self, service: &str, account: &str) -> Result<bool, String> {
+        let status = unsafe {
+            clk_keychain_delete(self.own_file, self.file.as_str(), service, account)
+        };
+        if status == NOT_FOUND {
+            return Ok(false);
+        }
+        if status != 0 {
+            return Err(problem("delete", service, account, status));
+        }
+        Ok(true)
+    }
+}
+
+pub fn get(service: &str, account: &str) -> Result<Option<String>, String> {
+    login().get(service, account)
+}
+
+pub fn set(service: &str, account: &str, password: &str) -> Result<(), String> {
+    login().set(service, account, password)
+}
+
+pub fn delete(service: &str, account: &str) -> Result<bool, String> {
+    login().delete(service, account)
+}
+
+pub fn get_secret(service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
+    login().get_secret(service, account)
+}
+
+pub fn set_secret(service: &str, account: &str, secret: &Vec<u8>) -> Result<(), String> {
+    login().set_secret(service, account, secret)
+}
+
+// Runs every check on one keychain file that the test made, and says what was wrong.
+fn check_temporary(path: &str, other: &str) -> Result<(), String> {
+    let k = at(path);
+    let service = "clack.keychain.test";
+    if !k.get(service, "a")?.is_none() {
+        return Err("a new keychain has the item".to_string());
+    }
+    if k.delete(service, "a")? {
+        return Err("deleted what was not there".to_string());
+    }
+    k.set(service, "a", "first")?;
+    k.set(service, "a", "säcond ✓")?;
+    k.set(service, "b", "")?;
+    if k.get(service, "a")?.unwrap() != "säcond ✓" {
+        return Err("update was not read back".to_string());
+    }
+    if k.get(service, "b")?.unwrap() != "" {
+        return Err("the empty password changed".to_string());
+    }
+    let binary: Vec<u8> = vec![0, 255, 0, 128, 10];
+    k.set_secret(service, "bin", &binary)?;
+    let back = k.get_secret(service, "bin")?.unwrap();
+    if std::encoding::hex::encode(&back) != "00ff00800a" {
+        return Err("bytes changed".to_string());
+    }
+    if k.get(service, "bin").is_ok() {
+        return Err("bytes that are not UTF-8 were read as text".to_string());
+    }
+    if k.get("", "a").is_ok() || k.get(service, "").is_ok() || k.delete("", "").is_ok() || k.set("", "a", "x").is_ok() {
+        return Err("an empty name was accepted".to_string());
+    }
+    if at("").get(service, "a").is_ok() {
+        return Err("an empty path was accepted".to_string());
+    }
+    if at(other).get(service, "a").is_ok() {
+        return Err("a keychain that does not exist was read".to_string());
+    }
+    if !k.delete(service, "a")? || !k.get(service, "a")?.is_none() {
+        return Err("delete left the item".to_string());
+    }
+    if k.get(service, "b")?.is_none() {
+        return Err("delete took another item".to_string());
+    }
+    Ok(())
+}
+
+#[test]
+fn items_in_a_temporary_keychain() {
+    let name = format!("clack-keychain-test-{}.keychain-db", std::time::monotonic_ns());
+    let path = std::path::join(std::env::temp_dir().as_str(), name.as_str());
+    let other = format!("{}.missing", path);
+    std::process::run("/usr/bin/security", vec!["create-keychain", "-p", "test", path.as_str()], ".");
+    let result = check_temporary(path.as_str(), other.as_str());
+    std::process::run("/usr/bin/security", vec!["delete-keychain", path.as_str()], ".");
+    assert!(!std::fs::exists(path.as_str()));
+    if let Err(why) = result {
+        panic!("{}", why);
+    }
+}
+
+fn threads_path(stamp: i64) -> String {
+    let name = format!("clack-keychain-threads-{}.keychain-db", stamp);
+    std::path::join(std::env::temp_dir().as_str(), name.as_str())
+}
+
+// The number of saves that failed. Every thread makes the item, which another one may have made or deleted just before.
+fn save_and_delete(stamp: i64) -> i64 {
+    let k = at(threads_path(stamp).as_str());
+    let mut failed: i64 = 0;
+    let mut i: i64 = 0;
+    while i < 40 {
+        if k.set("clack.keychain.test", "shared", "value").is_err() {
+            failed += 1;
+        }
+        let _ = k.delete("clack.keychain.test", "shared");
+        i += 1;
+    }
+    failed
+}
+
+#[test]
+fn threads_that_save_the_same_item() {
+    let stamp = std::time::monotonic_ns();
+    let path = threads_path(stamp);
+    std::process::run("/usr/bin/security", vec!["create-keychain", "-p", "test", path.as_str()], ".");
+    let a = std::thread::spawn(save_and_delete, stamp);
+    let b = std::thread::spawn(save_and_delete, stamp);
+    let failed = save_and_delete(stamp) + std::thread::join(a) + std::thread::join(b);
+    std::process::run("/usr/bin/security", vec!["delete-keychain", path.as_str()], ".");
+    assert!(!std::fs::exists(path.as_str()));
+    assert_eq!(failed, 0);
+}
+
+fn is_text(bytes: Vec<u8>) -> bool {
+    let mut out = String::new();
+    unsafe {
+        clk_keychain_text(&bytes, &mut out)
+    }
+}
+
+#[test]
+fn only_utf8_is_text() {
+    assert!(is_text(vec![]));
+    assert!(is_text(vec![97, 0, 98]));
+    assert!(is_text(vec![0xf0, 0x9f, 0x98, 0x80]));
+    assert!(!is_text(vec![0xc0, 0x80]));
+    assert!(!is_text(vec![0xed, 0xa0, 0x80]));
+    assert!(!is_text(vec![0xf4, 0x90, 0x80, 0x80]));
+    assert!(!is_text(vec![97, 0xe2, 0x82]));
+    assert!(!is_text(vec![0x80]));
+}
+
+#[test]
+fn wipe_clears_the_secret() {
+    let mut secret: Vec<u8> = vec![1, 2, 3];
+    wipe(&mut secret);
+    assert_eq!(std::encoding::hex::encode(&secret), "000000");
+    let mut empty: Vec<u8> = Vec::new();
+    wipe(&mut empty);
+    assert!(empty.is_empty());
+}

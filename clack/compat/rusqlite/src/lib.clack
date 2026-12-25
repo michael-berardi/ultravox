@@ -1,0 +1,620 @@
+//! The part of rusqlite 0.40 that UltraTerm uses, under the same names.
+//!
+//! What differs from the crate: `query_map` reads all rows before it gives out the first, and `ToSql::to_sql` gives the value itself.
+use std::path::Path;
+use std::time::Duration;
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+pub mod types {
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum Value { Null, Integer(i64), Real(f64), Text(String), Blob(Vec<u8>) }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Type { Null, Integer, Real, Text, Blob }
+
+    pub enum FromSqlError { InvalidType, OutOfRange(i64) }
+
+    pub trait ToSql {
+        fn to_sql(&self) -> Value;
+    }
+    impl ToSql for str { fn to_sql(&self) -> Value { Value::Text(self.to_string()) } }
+    impl ToSql for i64 { fn to_sql(&self) -> Value { Value::Integer(*self) } }
+    impl ToSql for i32 { fn to_sql(&self) -> Value { Value::Integer(*self as i64) } }
+    impl ToSql for u32 { fn to_sql(&self) -> Value { Value::Integer(*self as i64) } }
+    impl ToSql for f64 { fn to_sql(&self) -> Value { Value::Real(*self) } }
+    impl ToSql for f32 { fn to_sql(&self) -> Value { Value::Real(*self as f64) } }
+    impl ToSql for bool { fn to_sql(&self) -> Value { Value::Integer(if *self { 1 } else { 0 }) } }
+    impl ToSql for Vec<u8> { fn to_sql(&self) -> Value { Value::Blob(self.clone()) } }
+    impl ToSql for Value { fn to_sql(&self) -> Value { self.clone() } }
+    impl<T: ToSql> ToSql for Option<T> {
+        fn to_sql(&self) -> Value { match self { Some(v) => v.to_sql(), None => Value::Null } }
+    }
+    impl<T: ToSql + ?Sized> ToSql for &T { fn to_sql(&self) -> Value { (**self).to_sql() } }
+
+    pub trait FromSql: Sized {
+        fn column_result(value: &Value) -> Result<Self, FromSqlError>;
+    }
+    impl FromSql for i64 {
+        fn column_result(value: &Value) -> Result<i64, FromSqlError> {
+            match value { Value::Integer(n) => Ok(*n), _ => Err(FromSqlError::InvalidType) }
+        }
+    }
+    impl FromSql for i32 {
+        fn column_result(value: &Value) -> Result<i32, FromSqlError> {
+            match value {
+                Value::Integer(n) => if *n >= -2147483648 && *n <= 2147483647 { Ok(*n as i32) } else { Err(FromSqlError::OutOfRange(*n)) },
+                _ => Err(FromSqlError::InvalidType),
+            }
+        }
+    }
+    impl FromSql for u32 {
+        fn column_result(value: &Value) -> Result<u32, FromSqlError> {
+            match value {
+                Value::Integer(n) => if *n >= 0 && *n <= 4294967295 { Ok(*n as u32) } else { Err(FromSqlError::OutOfRange(*n)) },
+                _ => Err(FromSqlError::InvalidType),
+            }
+        }
+    }
+    impl FromSql for f64 {
+        fn column_result(value: &Value) -> Result<f64, FromSqlError> {
+            match value { Value::Real(f) => Ok(*f), Value::Integer(n) => Ok(*n as f64), _ => Err(FromSqlError::InvalidType) }
+        }
+    }
+    impl FromSql for f32 {
+        fn column_result(value: &Value) -> Result<f32, FromSqlError> {
+            match value { Value::Real(f) => Ok(*f as f32), Value::Integer(n) => Ok(*n as f32), _ => Err(FromSqlError::InvalidType) }
+        }
+    }
+    impl FromSql for bool {
+        fn column_result(value: &Value) -> Result<bool, FromSqlError> {
+            match value { Value::Integer(n) => Ok(*n != 0), _ => Err(FromSqlError::InvalidType) }
+        }
+    }
+    impl FromSql for String {
+        fn column_result(value: &Value) -> Result<String, FromSqlError> {
+            match value { Value::Text(s) => Ok(s.clone()), _ => Err(FromSqlError::InvalidType) }
+        }
+    }
+    impl FromSql for Vec<u8> {
+        fn column_result(value: &Value) -> Result<Vec<u8>, FromSqlError> {
+            match value { Value::Blob(b) => Ok(b.clone()), _ => Err(FromSqlError::InvalidType) }
+        }
+    }
+    impl FromSql for Value {
+        fn column_result(value: &Value) -> Result<Value, FromSqlError> { Ok(value.clone()) }
+    }
+    impl<T: FromSql> FromSql for Option<T> {
+        fn column_result(value: &Value) -> Result<Option<T>, FromSqlError> {
+            match value { Value::Null => Ok(None), _ => Ok(Some(T::column_result(value)?)) }
+        }
+    }
+}
+
+pub use types::ToSql;
+pub use types::FromSql;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorCode {
+    InternalMalfunction, PermissionDenied, OperationAborted, DatabaseBusy, DatabaseLocked, OutOfMemory, ReadOnly,
+    OperationInterrupted, SystemIoFailure, DatabaseCorrupt, NotFound, DiskFull, CannotOpen,
+    FileLockingProtocolFailed, SchemaChanged, TooBig, ConstraintViolation, TypeMismatch, ApiMisuse,
+    NoLargeFileSupport, AuthorizationForStatementDenied, ParameterOutOfRange, NotADatabase, Unknown,
+}
+
+fn code_of(primary: i64) -> ErrorCode {
+    match primary {
+        2 => ErrorCode::InternalMalfunction, 3 => ErrorCode::PermissionDenied, 4 => ErrorCode::OperationAborted,
+        5 => ErrorCode::DatabaseBusy, 6 => ErrorCode::DatabaseLocked, 7 => ErrorCode::OutOfMemory,
+        8 => ErrorCode::ReadOnly, 9 => ErrorCode::OperationInterrupted, 10 => ErrorCode::SystemIoFailure,
+        11 => ErrorCode::DatabaseCorrupt, 12 => ErrorCode::NotFound, 13 => ErrorCode::DiskFull,
+        14 => ErrorCode::CannotOpen, 15 => ErrorCode::FileLockingProtocolFailed, 17 => ErrorCode::SchemaChanged,
+        18 => ErrorCode::TooBig, 19 => ErrorCode::ConstraintViolation, 20 => ErrorCode::TypeMismatch,
+        21 => ErrorCode::ApiMisuse, 22 => ErrorCode::NoLargeFileSupport,
+        23 => ErrorCode::AuthorizationForStatementDenied, 25 => ErrorCode::ParameterOutOfRange,
+        26 => ErrorCode::NotADatabase, _ => ErrorCode::Unknown,
+    }
+}
+
+// SQLite's own words (sqlite3_errstr) for a code without a message.
+fn words_of(primary: i32) -> String {
+    match primary {
+        1 => "SQL logic error", 3 => "access permission denied", 5 => "database is locked",
+        6 => "database table is locked", 7 => "out of memory", 8 => "attempt to write a readonly database",
+        9 => "interrupted", 10 => "disk I/O error", 11 => "database disk image is malformed",
+        13 => "database or disk is full", 14 => "unable to open database file", 19 => "constraint failed",
+        20 => "datatype mismatch", 21 => "bad parameter or other API misuse", 26 => "file is not a database",
+        _ => "unknown error",
+    }.to_string()
+}
+
+pub mod ffi {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct FfiError {
+        pub code: super::ErrorCode,
+        pub extended_code: i32,
+    }
+    impl FfiError {
+        pub fn new(result_code: i32) -> FfiError {
+            FfiError { code: super::code_of((result_code % 256) as i64), extended_code: result_code }
+        }
+    }
+    impl std::fmt::Debug for FfiError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "Error {{ code: {:?}, extended_code: {} }}", self.code, self.extended_code)
+        }
+    }
+    // Two modules cannot each declare an `Error`, so this one is renamed on the way out.
+    pub use self::FfiError as Error;
+
+    pub const SQLITE_ERROR: i32 = 1;
+    pub const SQLITE_BUSY: i32 = 5;
+    pub const SQLITE_LOCKED: i32 = 6;
+    pub const SQLITE_READONLY: i32 = 8;
+    pub const SQLITE_CONSTRAINT: i32 = 19;
+}
+
+#[derive(Debug)]
+pub enum Error {
+    SqliteFailure(ffi::FfiError, Option<String>),
+    QueryReturnedNoRows,
+    QueryReturnedMoreThanOneRow,
+    ExecuteReturnedResults,
+    MultipleStatement,
+    InvalidColumnIndex(usize),
+    InvalidColumnName(String),
+    InvalidColumnType(usize, String, types::Type),
+    IntegralValueOutOfRange(usize, i64),
+    InvalidParameterCount(usize, usize),
+    FromSqlConversionFailure(usize, types::Type, Box<dyn std::error::Error>),
+    ToSqlConversionFailure(Box<dyn std::error::Error>),
+}
+
+impl Error {
+    /// SQLite's code, if the error came from SQLite.
+    pub fn sqlite_error_code(&self) -> Option<ErrorCode> {
+        match self { Error::SqliteFailure(e, _) => Some(e.code), _ => None }
+    }
+    fn words(&self) -> String {
+        match self {
+            Error::SqliteFailure(_, Some(message)) => message.clone(),
+            Error::SqliteFailure(e, None) => format!("Error code {}: {}", e.extended_code, words_of(e.extended_code % 256)),
+            Error::QueryReturnedNoRows => "Query returned no rows".to_string(),
+            Error::QueryReturnedMoreThanOneRow => "Query returned more than one row".to_string(),
+            Error::ExecuteReturnedResults => "Execute returned results - did you mean to call query?".to_string(),
+            Error::MultipleStatement => "Multiple statements provided".to_string(),
+            Error::InvalidColumnIndex(i) => format!("Invalid column index: {}", i),
+            Error::InvalidColumnName(name) => format!("Invalid column name: {}", name),
+            Error::InvalidColumnType(i, name, kind) => format!("Invalid column type {:?} at index: {}, name: {}", kind, i, name),
+            Error::IntegralValueOutOfRange(i, n) => format!("Integer {} out of range at index {}", n, i),
+            Error::FromSqlConversionFailure(i, kind, e) => format!("Conversion error from type {:?} at index: {}, {}", kind, i, e),
+            Error::ToSqlConversionFailure(e) => e.to_string(),
+            Error::InvalidParameterCount(got, needed) => format!("Wrong number of parameters passed to query. Got {}, needed {}", got, needed),
+        }
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.words()) }
+}
+impl std::error::Error for Error {}
+
+fn failure(e: sqlite::Error) -> Error {
+    if e.code == 21 && e.message.starts_with("execute got a row") {
+        Error::ExecuteReturnedResults
+    } else if e.code == 21 && e.message.starts_with("more than one statement") {
+        Error::MultipleStatement
+    } else {
+        Error::SqliteFailure(ffi::FfiError { code: code_of(e.code), extended_code: e.extended as i32 }, Some(e.message.clone()))
+    }
+}
+
+fn done(r: Result<(), sqlite::Error>) -> Result<()> {
+    match r { Ok(_) => Ok(()), Err(e) => Err(failure(e)) }
+}
+
+pub trait OptionalExtension<T> {
+    fn optional(self) -> Result<Option<T>>;
+}
+impl<T> OptionalExtension<T> for Result<T, Error> {
+    fn optional(self) -> Result<Option<T>> {
+        match self { Ok(v) => Ok(Some(v)), Err(Error::QueryReturnedNoRows) => Ok(None), Err(e) => Err(e) }
+    }
+}
+
+// ---- parameters ----
+
+pub struct ParamList {
+    pub values: Vec<types::Value>,
+}
+pub fn param_list(values: Vec<types::Value>) -> ParamList { ParamList { values: values } }
+
+/// The parameters of a statement, each of its own type.
+#[macro_export]
+macro_rules! params {
+    () => { $crate::param_list(Vec::new()) };
+    ($($p:expr),+ $(,)?) => { $crate::param_list(vec![$($crate::ToSql::to_sql(&$p)),+]) };
+}
+
+pub trait Params {
+    fn values(&self) -> Vec<types::Value>;
+}
+impl Params for ParamList { fn values(&self) -> Vec<types::Value> { self.values.clone() } }
+// `[]` is `[(); 0]` to the compiler.
+impl<const N: usize> Params for [(); N] { fn values(&self) -> Vec<types::Value> { Vec::new() } }
+impl<A: ToSql> Params for (A,) { fn values(&self) -> Vec<types::Value> { vec![self.0.to_sql()] } }
+impl<A: ToSql, B: ToSql> Params for (A, B) { fn values(&self) -> Vec<types::Value> { vec![self.0.to_sql(), self.1.to_sql()] } }
+impl<A: ToSql, B: ToSql, C: ToSql> Params for (A, B, C) { fn values(&self) -> Vec<types::Value> { vec![self.0.to_sql(), self.1.to_sql(), self.2.to_sql()] } }
+impl<A: ToSql, B: ToSql, C: ToSql, D: ToSql> Params for (A, B, C, D) { fn values(&self) -> Vec<types::Value> { vec![self.0.to_sql(), self.1.to_sql(), self.2.to_sql(), self.3.to_sql()] } }
+impl<A: ToSql, B: ToSql, C: ToSql, D: ToSql, E: ToSql> Params for (A, B, C, D, E) { fn values(&self) -> Vec<types::Value> { vec![self.0.to_sql(), self.1.to_sql(), self.2.to_sql(), self.3.to_sql(), self.4.to_sql()] } }
+impl<A: ToSql, B: ToSql, C: ToSql, D: ToSql, E: ToSql, F: ToSql> Params for (A, B, C, D, E, F) { fn values(&self) -> Vec<types::Value> { vec![self.0.to_sql(), self.1.to_sql(), self.2.to_sql(), self.3.to_sql(), self.4.to_sql(), self.5.to_sql()] } }
+impl<A: ToSql, B: ToSql, C: ToSql, D: ToSql, E: ToSql, F: ToSql, G: ToSql> Params for (A, B, C, D, E, F, G) { fn values(&self) -> Vec<types::Value> { vec![self.0.to_sql(), self.1.to_sql(), self.2.to_sql(), self.3.to_sql(), self.4.to_sql(), self.5.to_sql(), self.6.to_sql()] } }
+impl<A: ToSql, B: ToSql, C: ToSql, D: ToSql, E: ToSql, F: ToSql, G: ToSql, H: ToSql> Params for (A, B, C, D, E, F, G, H) { fn values(&self) -> Vec<types::Value> { vec![self.0.to_sql(), self.1.to_sql(), self.2.to_sql(), self.3.to_sql(), self.4.to_sql(), self.5.to_sql(), self.6.to_sql(), self.7.to_sql()] } }
+impl<A: ToSql, B: ToSql, C: ToSql, D: ToSql, E: ToSql, F: ToSql, G: ToSql, H: ToSql, I: ToSql> Params for (A, B, C, D, E, F, G, H, I) { fn values(&self) -> Vec<types::Value> { vec![self.0.to_sql(), self.1.to_sql(), self.2.to_sql(), self.3.to_sql(), self.4.to_sql(), self.5.to_sql(), self.6.to_sql(), self.7.to_sql(), self.8.to_sql()] } }
+impl<A: ToSql, B: ToSql, C: ToSql, D: ToSql, E: ToSql, F: ToSql, G: ToSql, H: ToSql, I: ToSql, J: ToSql> Params for (A, B, C, D, E, F, G, H, I, J) { fn values(&self) -> Vec<types::Value> { vec![self.0.to_sql(), self.1.to_sql(), self.2.to_sql(), self.3.to_sql(), self.4.to_sql(), self.5.to_sql(), self.6.to_sql(), self.7.to_sql(), self.8.to_sql(), self.9.to_sql()] } }
+impl<A: ToSql, B: ToSql, C: ToSql, D: ToSql, E: ToSql, F: ToSql, G: ToSql, H: ToSql, I: ToSql, J: ToSql, K: ToSql> Params for (A, B, C, D, E, F, G, H, I, J, K) { fn values(&self) -> Vec<types::Value> { vec![self.0.to_sql(), self.1.to_sql(), self.2.to_sql(), self.3.to_sql(), self.4.to_sql(), self.5.to_sql(), self.6.to_sql(), self.7.to_sql(), self.8.to_sql(), self.9.to_sql(), self.10.to_sql()] } }
+impl<T: ToSql, const N: usize> Params for [T; N] {
+    fn values(&self) -> Vec<types::Value> { self.iter().map(|item| item.to_sql()).collect() }
+}
+
+// ---- rows ----
+
+pub trait RowIndex {
+    fn idx(&self, stmt: &sqlite::Stmt) -> Result<usize>;
+}
+impl RowIndex for usize {
+    fn idx(&self, stmt: &sqlite::Stmt) -> Result<usize> {
+        if *self < stmt.column_count() { Ok(*self) } else { Err(Error::InvalidColumnIndex(*self)) }
+    }
+}
+impl RowIndex for str {
+    fn idx(&self, stmt: &sqlite::Stmt) -> Result<usize> {
+        let wanted = self.to_lowercase();
+        let count = stmt.column_count();
+        let mut i: usize = 0;
+        while i < count {
+            if let Ok(name) = stmt.column_name(i) {
+                if name.to_lowercase() == wanted { return Ok(i); }
+            }
+            i += 1;
+        }
+        Err(Error::InvalidColumnName(self.to_string()))
+    }
+}
+impl<T: RowIndex + ?Sized> RowIndex for &T { fn idx(&self, stmt: &sqlite::Stmt) -> Result<usize> { (**self).idx(stmt) } }
+
+fn owned(value: sqlite::Value) -> types::Value {
+    match value {
+        sqlite::Value::Null => types::Value::Null,
+        sqlite::Value::Int(n) => types::Value::Integer(n),
+        sqlite::Value::Float(f) => types::Value::Real(f),
+        sqlite::Value::Text(s) => types::Value::Text(s),
+        sqlite::Value::Blob(b) => types::Value::Blob(b),
+    }
+}
+
+fn kind_of(value: &types::Value) -> types::Type {
+    match value {
+        types::Value::Null => types::Type::Null,
+        types::Value::Integer(_) => types::Type::Integer,
+        types::Value::Real(_) => types::Type::Real,
+        types::Value::Text(_) => types::Type::Text,
+        types::Value::Blob(_) => types::Type::Blob,
+    }
+}
+
+pub struct Row<'stmt> {
+    stmt: &'stmt sqlite::Stmt,
+}
+
+impl<'stmt> Row<'stmt> {
+    pub fn get<I: RowIndex, T: FromSql>(&self, index: I) -> Result<T> {
+        let i = index.idx(self.stmt)?;
+        let value = match self.stmt.column(i) { Ok(v) => owned(v), Err(e) => return Err(failure(e)) };
+        match T::column_result(&value) {
+            Ok(out) => Ok(out),
+            Err(types::FromSqlError::OutOfRange(n)) => Err(Error::IntegralValueOutOfRange(i, n)),
+            Err(types::FromSqlError::InvalidType) => {
+                let name = match self.stmt.column_name(i) { Ok(n) => n, Err(e) => return Err(failure(e)) };
+                Err(Error::InvalidColumnType(i, name, kind_of(&value)))
+            }
+        }
+    }
+}
+
+// ---- statements ----
+
+fn plain(values: &Vec<types::Value>) -> Vec<sqlite::Value> {
+    let mut out: Vec<sqlite::Value> = Vec::new();
+    for value in values {
+        out.push(match value {
+            types::Value::Null => sqlite::Value::Null,
+            types::Value::Integer(n) => sqlite::Value::Int(*n),
+            types::Value::Real(f) => sqlite::Value::Float(*f),
+            types::Value::Text(s) => sqlite::Value::Text(s.clone()),
+            types::Value::Blob(b) => sqlite::Value::Blob(b.clone()),
+        });
+    }
+    out
+}
+
+// The sqlite package does not tell how many parameters a statement has, so a wrong count is found by trying.
+fn wrong_count(stmt: &sqlite::Stmt, given: usize, e: sqlite::Error) -> Error {
+    if e.code != 25 { return failure(e); }
+    let mut nulls: Vec<sqlite::Value> = Vec::new();
+    while nulls.len() <= 32766 {
+        if stmt.bind(&nulls).is_ok() { return Error::InvalidParameterCount(given, nulls.len()); }
+        nulls.push(sqlite::Value::Null);
+    }
+    failure(e)
+}
+
+fn bind(stmt: &sqlite::Stmt, values: &Vec<types::Value>) -> Result<()> {
+    let given = values.len();
+    match stmt.bind(&plain(values)) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(wrong_count(stmt, given, e)),
+    }
+}
+
+/// The rows of `query_map`. Unlike rusqlite's, they are all read before the first is given out.
+pub struct MappedRows<T> {
+    left: Vec<Result<T>>,
+}
+impl<T> Iterator for MappedRows<T> {
+    type Item = Result<T>;
+    fn next(&mut self) -> Option<Result<T>> { self.left.pop() }
+}
+
+pub struct Statement {
+    stmt: sqlite::Stmt,
+}
+
+impl Drop for Statement {
+    fn drop(&mut self) { let _ = self.stmt.release(); }
+}
+
+impl Statement {
+    /// The number of rows changed.
+    pub fn execute<P: Params>(&mut self, params: P) -> Result<usize> {
+        let values = params.values();
+        let given = values.len();
+        match self.stmt.execute(&plain(&values)) {
+            Ok(n) => Ok(n as usize),
+            Err(e) => Err(wrong_count(&self.stmt, given, e)),
+        }
+    }
+
+    pub fn query_map<T, P: Params, F: FnMut(&Row<'_>) -> Result<T>>(&mut self, params: P, mut f: F) -> Result<MappedRows<T>> {
+        bind(&self.stmt, &params.values())?;
+        let mut all: Vec<Result<T>> = Vec::new();
+        loop {
+            match self.stmt.step() {
+                Ok(has) => {
+                    if !has { break; }
+                    let row = Row { stmt: &self.stmt };
+                    all.push(f(&row));
+                }
+                Err(e) => { all.push(Err(failure(e))); break; }
+            }
+        }
+        let _ = self.stmt.reset();
+        all.reverse();
+        Ok(MappedRows { left: all })
+    }
+
+    pub fn query_row<T, P: Params, F: FnOnce(&Row<'_>) -> Result<T>>(&mut self, params: P, f: F) -> Result<T> {
+        self.first(&params.values(), false, f)
+    }
+
+    /// Like `query_row`, and a second row is an error.
+    pub fn query_one<T, P: Params, F: FnOnce(&Row<'_>) -> Result<T>>(&mut self, params: P, f: F) -> Result<T> {
+        self.first(&params.values(), true, f)
+    }
+
+    fn first<T, F: FnOnce(&Row<'_>) -> Result<T>>(&mut self, values: &Vec<types::Value>, only: bool, f: F) -> Result<T> {
+        bind(&self.stmt, values)?;
+        let out = match self.stmt.step() {
+            Ok(true) => { let row = Row { stmt: &self.stmt }; f(&row) }
+            Ok(false) => Err(Error::QueryReturnedNoRows),
+            Err(e) => Err(failure(e)),
+        };
+        let more = if only && out.is_ok() { self.stmt.step() } else { Ok(false) };
+        let _ = self.stmt.reset();
+        match more {
+            Ok(true) => Err(Error::QueryReturnedMoreThanOneRow),
+            Ok(false) => out,
+            Err(e) => Err(failure(e)),
+        }
+    }
+
+    pub fn exists<P: Params>(&mut self, params: P) -> Result<bool> {
+        bind(&self.stmt, &params.values())?;
+        let out = match self.stmt.step() { Ok(has) => Ok(has), Err(e) => Err(failure(e)) };
+        let _ = self.stmt.reset();
+        out
+    }
+}
+
+// ---- connections ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenFlags {
+    pub bits: i64,
+}
+impl OpenFlags {
+    pub const SQLITE_OPEN_READ_ONLY: OpenFlags = OpenFlags { bits: 1 };
+    pub const SQLITE_OPEN_READ_WRITE: OpenFlags = OpenFlags { bits: 2 };
+    pub const SQLITE_OPEN_CREATE: OpenFlags = OpenFlags { bits: 4 };
+    pub const SQLITE_OPEN_URI: OpenFlags = OpenFlags { bits: 64 };
+    pub const SQLITE_OPEN_MEMORY: OpenFlags = OpenFlags { bits: 128 };
+    pub const SQLITE_OPEN_NO_MUTEX: OpenFlags = OpenFlags { bits: 32768 };
+    pub const SQLITE_OPEN_FULL_MUTEX: OpenFlags = OpenFlags { bits: 65536 };
+    pub const SQLITE_OPEN_NOFOLLOW: OpenFlags = OpenFlags { bits: 16777216 };
+}
+impl std::ops::BitOr for OpenFlags {
+    type Output = OpenFlags;
+    fn bitor(self, other: OpenFlags) -> OpenFlags { OpenFlags { bits: self.bits | other.bits } }
+}
+
+#[derive(Clone, Copy)]
+pub enum TransactionBehavior { Deferred, Immediate, Exclusive }
+
+pub enum DatabaseName { Main, Temp }
+
+pub struct Connection {
+    db: sqlite::Db,
+    file: String,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) { let _ = self.db.close(); }
+}
+
+fn opened(path: &Path, flags: i64) -> Result<Connection> {
+    let path = path.to_string_lossy();
+    let db = match sqlite::open_with_flags(&path, flags) {
+        Ok(db) => db,
+        Err(e) => {
+            let message = format!("{}: {}", e.message, path);
+            return Err(Error::SqliteFailure(ffi::FfiError { code: code_of(e.code), extended_code: e.extended as i32 }, Some(message)));
+        }
+    };
+    // What rusqlite's `path()` gives: SQLite's full name of the file, empty in memory.
+    let mut file = String::new();
+    let none: Vec<sqlite::Value> = Vec::new();
+    if let Ok(row) = db.query_row("PRAGMA database_list", &none) {
+        if let Ok(name) = row.text(2) { file = name; }
+    }
+    Ok(Connection { db: db, file: file })
+}
+
+impl Connection {
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Connection> {
+        opened(path.as_ref(), 2 + 4 + 64 + 32768)
+    }
+    pub fn open_with_flags<P: AsRef<Path>>(path: P, flags: OpenFlags) -> Result<Connection> {
+        opened(path.as_ref(), flags.bits)
+    }
+    pub fn open_in_memory() -> Result<Connection> {
+        opened(Path::new(":memory:"), 2 + 4 + 64 + 32768)
+    }
+
+    pub fn path(&self) -> Option<&str> { Some(self.file.as_str()) }
+
+    pub fn busy_timeout(&self, timeout: Duration) -> Result<()> {
+        done(self.db.busy_timeout(timeout.as_millis() as i64))
+    }
+
+    pub fn execute_batch(&self, sql: &str) -> Result<()> {
+        done(self.db.execute_batch(sql))
+    }
+
+    pub fn prepare(&self, sql: &str) -> Result<Statement> {
+        match self.db.prepare(sql) { Ok(s) => Ok(Statement { stmt: s }), Err(e) => Err(failure(e)) }
+    }
+
+    pub fn prepare_cached(&self, sql: &str) -> Result<Statement> {
+        match self.db.prepare_cached(sql) { Ok(s) => Ok(Statement { stmt: s }), Err(e) => Err(failure(e)) }
+    }
+
+    /// The number of rows changed.
+    pub fn execute<P: Params>(&self, sql: &str, params: P) -> Result<usize> {
+        self.prepare(sql)?.execute(params)
+    }
+
+    pub fn query_row<T, P: Params, F: FnOnce(&Row<'_>) -> Result<T>>(&self, sql: &str, params: P, f: F) -> Result<T> {
+        self.prepare(sql)?.query_row(params, f)
+    }
+
+    /// Like `query_row`, and a second row is an error.
+    pub fn query_one<T, P: Params, F: FnOnce(&Row<'_>) -> Result<T>>(&self, sql: &str, params: P, f: F) -> Result<T> {
+        self.prepare(sql)?.query_one(params, f)
+    }
+
+    pub fn last_insert_rowid(&self) -> i64 { self.db.last_insert_rowid() }
+    pub fn changes(&self) -> u64 { self.db.changes() as u64 }
+    /// The rows changed since the connection was opened.
+    pub fn total_changes(&self) -> u64 {
+        self.query_row("SELECT total_changes()", [], |row| row.get::<_, i64>(0)).unwrap_or(0) as u64
+    }
+    pub fn is_autocommit(&self) -> bool { self.db.is_autocommit() }
+
+    pub fn pragma_query_value<T, F: FnOnce(&Row<'_>) -> Result<T>>(&self, schema: Option<DatabaseName>, name: &str, f: F) -> Result<T> {
+        self.prepare(&pragma_sql(schema, name))?.query_row([], f)
+    }
+
+    pub fn pragma_update<V: ToSql>(&self, schema: Option<DatabaseName>, name: &str, value: V) -> Result<()> {
+        let written = match value.to_sql() {
+            types::Value::Integer(n) => format!("{}", n),
+            types::Value::Real(f) => format!("{}", f),
+            types::Value::Text(s) => format!("'{}'", s.replace("'", "''")),
+            _ => return Err(Error::SqliteFailure(ffi::FfiError::new(21), Some("a pragma value is a number or text".to_string()))),
+        };
+        let sql = format!("{} = {}", pragma_sql(schema, name), written);
+        self.execute_batch(&sql)
+    }
+
+    fn start(&self, behavior: TransactionBehavior) -> Result<()> {
+        self.execute_batch(match behavior {
+            TransactionBehavior::Deferred => "BEGIN DEFERRED",
+            TransactionBehavior::Immediate => "BEGIN IMMEDIATE",
+            TransactionBehavior::Exclusive => "BEGIN EXCLUSIVE",
+        })
+    }
+
+    pub fn transaction(&mut self) -> Result<Transaction<'_>> {
+        self.start(TransactionBehavior::Deferred)?;
+        Ok(Transaction { conn: self, open: true })
+    }
+    pub fn transaction_with_behavior(&mut self, behavior: TransactionBehavior) -> Result<Transaction<'_>> {
+        self.start(behavior)?;
+        Ok(Transaction { conn: self, open: true })
+    }
+    pub fn unchecked_transaction(&self) -> Result<Transaction<'_>> {
+        self.start(TransactionBehavior::Deferred)?;
+        Ok(Transaction { conn: self, open: true })
+    }
+}
+
+// Only a plain name goes into the SQL; rusqlite quotes it, which comes to the same for these.
+fn pragma_sql(schema: Option<DatabaseName>, name: &str) -> String {
+    let prefix = match schema {
+        Some(DatabaseName::Main) => "main.",
+        Some(DatabaseName::Temp) => "temp.",
+        None => "",
+    };
+    format!("PRAGMA {}\"{}\"", prefix, name.replace("\"", "\"\""))
+}
+
+/// Rolled back when dropped without `commit`.
+pub struct Transaction<'conn> {
+    conn: &'conn Connection,
+    open: bool,
+}
+
+impl<'conn> std::ops::Deref for Transaction<'conn> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection { self.conn }
+}
+
+impl<'conn> Drop for Transaction<'conn> {
+    fn drop(&mut self) {
+        if self.open && !self.conn.is_autocommit() {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+    }
+}
+
+impl<'conn> Transaction<'conn> {
+    pub fn commit(mut self) -> Result<()> {
+        self.conn.execute_batch("COMMIT")?;
+        self.open = false;
+        Ok(())
+    }
+    pub fn rollback(mut self) -> Result<()> {
+        self.open = false;
+        self.conn.execute_batch("ROLLBACK")
+    }
+}
+

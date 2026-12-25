@@ -1,0 +1,448 @@
+//! Start, tray, hotkeys, windows, quit.
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use desktop::{AppHandle, Emitter, Manager};
+
+mod commands;
+mod dispatch;
+mod events;
+mod legacy_migration;
+mod retention;
+mod state;
+mod states;
+mod update;
+pub mod voice_ipc;
+
+/// Pro surface: the closed Pro module in official builds, the always-locked
+/// stub in the open-source build. Both files expose the same functions, so
+/// core code paths never branch on the feature.
+#[cfg(feature = "ultravox-pro")]
+#[path = "pro/mod.clack"]
+pub mod pro_api;
+#[cfg(not(feature = "ultravox-pro"))]
+#[path = "pro_stub.clack"]
+pub mod pro_api;
+
+use state::AppState;
+
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+pub(crate) fn show_meeting_reminder(app: &AppHandle) -> Result<(), String> {
+    let window = app
+        .get_webview_window("meeting-reminder")
+        .ok_or_else(|| "meeting reminder window is unavailable".to_string())?;
+    window.show().map_err(|error| error.to_string())?;
+    let _ = window.unminimize();
+    window.set_focus().map_err(|error| error.to_string())
+}
+
+pub(crate) fn close_meeting_reminder(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("meeting-reminder") {
+        let _ = window.hide();
+    }
+}
+
+fn request_shutdown(app: &AppHandle) {
+    if SHUTTING_DOWN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    tokio::spawn(async move {
+        let state = app.state::<AppState>();
+        crate::pro_api::meeting::discard_active_meeting(state.inner()).await;
+        voice_ipc::cleanup_socket();
+        app.exit(0);
+    });
+}
+
+fn setup_tray(app: &AppHandle) -> Result<(), String> {
+    app.set_tray(serde_json::json!({
+        "icon": "tray-icon.png",
+        "template": true,
+        "tooltip": "UltraVox",
+        "menu": [
+            { "id": "open", "title": "Open UltraVox" },
+            { "id": "settings", "title": "Settings..." },
+            { "separator": true },
+            { "id": "quit", "title": "Quit" },
+        ],
+    }))
+}
+
+fn chosen_in_tray(app: &AppHandle, id: &str) {
+    match id {
+        "open" => show_main_window(app),
+        "settings" => {
+            show_main_window(app);
+            let _ = app.emit("navigate-to", "settings");
+        }
+        "quit" => request_shutdown(app),
+        _ => {}
+    }
+}
+
+mod hotkey {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use desktop::{AppHandle, Emitter, Manager};
+    use ultravox_macos_bridge as bridge;
+
+    use crate::commands;
+    use crate::events::{ShortcutTriggeredPayload, SHORTCUT_TRIGGERED};
+    use crate::state::AppState;
+
+    /// Set while the most recent key-down was forwarded to UltraTerm so the
+    /// matching key-up is suppressed too (voice-handoff contract v1).
+    static FORWARDED_VOICE_TRIGGER_DOWN: AtomicBool = AtomicBool::new(false);
+
+    pub fn on_hotkey_event(event: i32, combo: String) {
+        let action = match event {
+            0 => "down",
+            1 => "up",
+            _ => "unknown",
+        };
+        let shortcut = format!("{combo}:{action}");
+        let app = desktop::handle();
+        let _ = app.emit(SHORTCUT_TRIGGERED, ShortcutTriggeredPayload::new(shortcut.clone()));
+        tokio::spawn(async move {
+            let state = app.state::<AppState>();
+            if let Err(e) = handle_shortcut_event(state, shortcut).await {
+                eprintln!("shortcut event handling failed: {e}");
+            }
+        });
+    }
+
+    pub fn on_meeting_hotkey_event(event: i32, _combo: String) {
+        if event != 0 {
+            return;
+        }
+        tokio::spawn(async move {
+            let state = desktop::handle().state::<AppState>();
+            let active = state.meeting_session.lock().await.is_some();
+            let result = if active {
+                crate::pro_api::meeting::stop_meeting(state)
+                    .await
+                    .map(|_| String::new())
+            } else {
+                crate::pro_api::meeting::start_meeting(state).await
+            };
+            if let Err(error) = result {
+                eprintln!("meeting shortcut failed: {error}");
+            }
+        });
+    }
+
+    pub fn on_meeting_capture_failure(message: String) {
+        tokio::spawn(async move {
+            let state = desktop::handle().state::<AppState>();
+            let _transition = state.activity_transition.lock().await;
+            let session = {
+                let mut meeting = state.meeting_session.lock().await;
+                if meeting.as_ref().is_some_and(|session| session.stopping) {
+                    None
+                } else {
+                    meeting.take()
+                }
+            };
+            if let Some(session) = session {
+                let stopped = tokio::task::spawn_blocking(bridge::stop_meeting_capture).await;
+                if let Ok(Ok(audio_path)) = stopped {
+                    let _ = tokio::fs::remove_file(audio_path).await;
+                }
+                let _ = tokio::fs::remove_file(&session.output_path).await;
+                let _ = tokio::fs::remove_file(session.output_path.with_extension("m4a")).await;
+                let _ = state.emit_meeting_state_changed(false);
+            }
+            eprintln!("meeting capture failed: {message}");
+        });
+    }
+
+    fn register_key_combination_hotkey(key_combination: &str, hold_to_record: bool) {
+        if bridge::start_key_combination_hotkey(key_combination, hold_to_record) <= 0 {
+            eprintln!("failed to register global shortcut {key_combination}");
+        }
+    }
+
+    fn register_meeting_hotkey(key_combination: &str) {
+        bridge::stop_meeting_hotkey();
+        if bridge::start_meeting_hotkey(key_combination) <= 0 {
+            eprintln!("failed to register meeting shortcut {key_combination}");
+        }
+    }
+
+    fn register_modifier_only_hotkey(modifier: &str) {
+        bridge::stop_modifier_hotkey();
+        if modifier != "none" && bridge::start_modifier_hotkey(modifier) <= 0 {
+            eprintln!("failed to register modifier-only shortcut {modifier}");
+        }
+    }
+
+    /// Also after every change of the settings (state.clack), so that the hotkeys always follow them.
+    pub fn register(config: &ultravox_core::AppConfig) {
+        register_key_combination_hotkey(&config.key_combination, config.hold_to_record);
+        register_modifier_only_hotkey(&config.modifier_only_hotkey);
+        register_meeting_hotkey(&config.meeting_key_combination);
+    }
+
+    fn register_configured_hotkeys(app: &AppHandle) {
+        let state = app.state::<AppState>();
+        let cfg = match state.config.lock() {
+            Ok(config) => config.get().clone(),
+            Err(error) => {
+                eprintln!("failed to read shortcut configuration: {error}");
+                return;
+            }
+        };
+        register(&cfg);
+    }
+
+    pub fn setup(app: &AppHandle) {
+        if !bridge::is_accessibility_trusted(false) {
+            eprintln!(
+                "UltraVox needs Accessibility access to place its indicator and insert transcriptions"
+            );
+        }
+
+        bridge::set_key_combination_callback(on_hotkey_event);
+        bridge::set_meeting_hotkey_callback(on_meeting_hotkey_event);
+        bridge::set_meeting_capture_failure_callback(on_meeting_capture_failure);
+
+        register_configured_hotkeys(app);
+
+        let permission_app = app.clone();
+        let _watch: tokio::task::JoinHandle<()> = tokio::spawn(async move {
+            let mut was_trusted = false;
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let is_trusted = bridge::is_accessibility_trusted(false);
+                if is_trusted && !was_trusted {
+                    register_configured_hotkeys(&permission_app);
+                }
+                was_trusted = is_trusted;
+            }
+        });
+    }
+
+    async fn handle_shortcut_event(
+        state: desktop::State<'_, AppState>,
+        shortcut: String,
+    ) -> Result<(), String> {
+        let (trigger, action) = shortcut.rsplit_once(':').unwrap_or(("", "unknown"));
+        let hold_to_record = {
+            let cfg = state.config.lock().map_err(|e| e.to_string())?;
+            cfg.get().hold_to_record || cfg.get().modifier_only_hotkey.eq_ignore_ascii_case(trigger)
+        };
+        let recording = state.session.lock().await.is_some();
+
+        match action {
+            "down" => {
+                // Voice-handoff contract v1: when UltraTerm is frontmost and
+                // holds a live IPC listener, forward instead of the native flow.
+                if bridge::frontmost_application_bundle_id().as_deref()
+                    == Some(crate::commands::ULTRATERM_BUNDLE_IDENTIFIER)
+                    && crate::voice_ipc::publish_voice_trigger(trigger, action)
+                {
+                    FORWARDED_VOICE_TRIGGER_DOWN.store(true, Ordering::SeqCst);
+                    return Ok(());
+                }
+                // No live handoff this cycle: drop any stale forwarded marker
+                // so a declined press pair can never suppress the next up.
+                FORWARDED_VOICE_TRIGGER_DOWN.store(false, Ordering::SeqCst);
+                if recording {
+                    stop_shortcut_recording(state).await?;
+                } else {
+                    let (x, y, has_target) = bridge::capture_insertion_target();
+                    if !has_target {
+                        eprintln!(
+                            "no focused insertion target; indicator will use the mouse position"
+                        );
+                    }
+                    bridge::show_indicator(x, y);
+                    if let Err(error) = state.begin_recording().await {
+                        bridge::hide_indicator();
+                        bridge::clear_insertion_target();
+                        return Err(error);
+                    }
+                }
+            }
+            "up" => {
+                // A matching key-up after a forwarded press must not reach the
+                // native hold-to-record stop either (voice-handoff contract v1).
+                if FORWARDED_VOICE_TRIGGER_DOWN.swap(false, Ordering::SeqCst) {
+                    return Ok(());
+                }
+                if recording && hold_to_record {
+                    stop_shortcut_recording(state).await?;
+                }
+            }
+            _ => {}
+        }
+
+        Ok(())
+    }
+
+    async fn stop_shortcut_recording(state: desktop::State<'_, AppState>) -> Result<(), String> {
+        bridge::set_indicator_state("transcribing");
+        if let Err(error) = commands::stop_recording(state).await {
+            bridge::set_indicator_state("failed");
+            bridge::clear_insertion_target();
+            bridge::hide_indicator();
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+/// Tauri made it from tauri.conf.json at the start; its page shows the reminder by the name in the address.
+fn open_meeting_reminder(app: &AppHandle) -> Result<(), String> {
+    desktop::WebviewWindowBuilder::new(
+        app,
+        "meeting-reminder",
+        desktop::WebviewUrl::App("index.html?window=meeting-reminder".to_string()),
+    )
+    .title("Meeting detected")
+    .inner_size(400.0, 240.0)
+    .min_inner_size(360.0, 200.0)
+    .resizable(false)
+    .visible(false)
+    .transparent(true)
+    .decorations(false)
+    .always_on_top(true)
+    .level(5)
+    .center()
+    .focused(false)
+    .build()?;
+    Ok(())
+}
+
+/// One UltraVox per user, held by a lock that ends with the process. Bezel's own single instance would bring the first one's
+/// window up, and a background bootstrap by UltraTerm must never do that. A second launch ends at once: the updater opens the
+/// new version only after the old process is gone, and the lock with it.
+fn acquire_instance_lock() -> bool {
+    use std::os::unix::io::AsRawFd;
+    static LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+    let dir = match voice_ipc::darwin_user_temp_dir() {
+        Some(dir) => dir,
+        None => {
+            eprintln!("no single-instance check: no temporary folder");
+            return true;
+        }
+    };
+    let path = dir.join(format!("{}.instance.lock", desktop::identifier()));
+    let file = match std::fs::OpenOptions::new().create(true).read(true).write(true).open(&path) {
+        Ok(file) => file,
+        Err(error) => {
+            eprintln!("no single-instance check: {}: {error}", path.display());
+            return true;
+        }
+    };
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return false;
+    }
+    let _ = LOCK.set(file);
+    true
+}
+
+fn skips_instance_lock(args: &[String]) -> bool {
+    args.iter()
+        .skip(1)
+        .any(|a| a == "--headless" || a == "--mirror" || a == "--manifest")
+}
+
+/// Bezel asks this before it reads the command line: -1 goes on to the window, anything else ends the program with that code.
+pub fn early() -> i64 {
+    let args: Vec<String> = std::env::args().collect();
+    if skips_instance_lock(&args) || desktop::identifier() == "" || acquire_instance_lock() {
+        return -1;
+    }
+    0
+}
+
+/// The setup; Bezel has the window and the main loop. 0, or 1 to stop the launch.
+pub fn run() -> i64 {
+    desktop::Builder::default()
+        .on_menu_event(|app, event| chosen_in_tray(app, event.id()))
+        .setup(|app| {
+            // Bezel's headless and mirror runs are tests: no hotkeys, no socket, no tray and nothing removed.
+            let test = desktop::headless();
+            // Carry an installed user's data over from the pre-rebrand bundle
+            // identifier before any store opens.
+            if !test {
+                legacy_migration::run(app.handle());
+            }
+            let state = AppState::new(app.handle().clone())
+                .map_err(|e| format!("failed to initialize app state: {e}"))?;
+            app.manage(state);
+            open_meeting_reminder(app.handle())?;
+            if test {
+                return Ok(());
+            }
+            // Preload an installed model only; startup never downloads one.
+            app.state::<AppState>().warm_transcription_model(false);
+            pro_api::retex::start_retex_auto_refresh(app.handle().clone());
+            pro_api::start_entitlement_refresh(app.handle().clone());
+            voice_ipc::start(app.handle().clone());
+
+            hotkey::setup(app.handle());
+            // Remove leftover Light/Pro edition bundles from pre-0.11 installs.
+            std::thread::spawn(update::reconcile_legacy_editions);
+            // Once this version has run for a minute: delete the previous
+            // version's rollback copy and expired temporary leftovers.
+            retention::spawn_settled_cleanup(app.handle().clone());
+            setup_tray(app.handle())
+        })
+        .run(|_app, event| {
+            if event == desktop::RunEvent::Exit && !desktop::headless() {
+                voice_ipc::cleanup_socket();
+            }
+        })
+}
+
+/// What Bezel reports of a window, on the main thread. Not 0 keeps Bezel from doing what it would do.
+pub fn window_event(window: String, event: String, json: String) -> i64 {
+    let app = desktop::handle();
+    match event.as_str() {
+        // Closing the main window hides it: UltraVox keeps running for
+        // dictation, and a destroyed window could never be shown again from
+        // the menu, the Dock or UltraTerm's settings request.
+        "close-requested" if window == "main" && !SHUTTING_DOWN.load(Ordering::SeqCst) => {
+            if let Some(main) = app.get_webview_window("main") {
+                let _ = main.hide();
+            }
+            1
+        }
+        "reopen" => {
+            show_main_window(&app);
+            1
+        }
+        "quit-requested" if !SHUTTING_DOWN.load(Ordering::SeqCst) && !desktop::headless() => {
+            request_shutdown(&app);
+            1
+        }
+        _ => desktop::window_event(window, event, json),
+    }
+}
+
+#[cfg(test)]
+mod early_tests {
+    use super::skips_instance_lock;
+
+    #[test]
+    fn non_gui_flags_skip_instance_lock() {
+        let to_vec = |items: &[&str]| -> Vec<String> { items.iter().map(|s| s.to_string()).collect() };
+        assert!(!skips_instance_lock(&to_vec(&["ultravox"])));
+        assert!(!skips_instance_lock(&to_vec(&["ultravox", "--devtools"])));
+        assert!(!skips_instance_lock(&to_vec(&["--mirror"])));
+        assert!(skips_instance_lock(&to_vec(&["ultravox", "--headless"])));
+        assert!(skips_instance_lock(&to_vec(&["ultravox", "--mirror"])));
+        assert!(skips_instance_lock(&to_vec(&["ultravox", "--manifest"])));
+        assert!(skips_instance_lock(&to_vec(&["ultravox", "--eval", "1", "--headless"])));
+    }
+}

@@ -1,0 +1,256 @@
+// Uses chrono from outside the package, the way UltraTerm does, against values of chrono 0.4.45 (vectors.tsv).
+use chrono::{DateTime, Datelike, Days, Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
+
+fn main() {}
+
+fn rows(kind: &str) -> Vec<Vec<String>> {
+    let all = include_str!("vectors.tsv");
+    let mut out: Vec<Vec<String>> = Vec::new();
+    for line in all.lines() {
+        let mut cols: Vec<String> = Vec::new();
+        for c in line.split("\t") {
+            cols.push(c.to_string());
+        }
+        if cols[0] == kind {
+            out.push(cols);
+        }
+    }
+    out
+}
+
+fn num(s: &str) -> i64 {
+    s.parse::<i64>().unwrap()
+}
+
+fn set_zone(name: &str) {
+    std::env::set_var("TZ", name);
+}
+
+fn instant_columns(secs: i64, ns: u32) -> Vec<String> {
+    let u = DateTime::<Utc>::from_timestamp(secs, ns).unwrap();
+    let l = u.with_timezone(&Local);
+    let mut cols: Vec<String> = Vec::new();
+    cols.push(u.to_rfc3339());
+    cols.push(l.to_rfc3339());
+    cols.push(u.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    cols.push(l.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    cols.push(u.to_rfc3339_opts(chrono::SecondsFormat::Secs, false));
+    cols.push(l.to_rfc3339_opts(chrono::SecondsFormat::Secs, false));
+    cols.push(u.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    cols.push(l.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    cols.push(u.to_rfc3339_opts(chrono::SecondsFormat::Millis, false));
+    cols.push(l.to_rfc3339_opts(chrono::SecondsFormat::Millis, false));
+    for f in ["%Y-%m-%d", "%z", "%Y-%m-%dT%H:%M:%S%:z", "%Z", "%H:%M", "%Y-%m-%d %H:%M UTC", "%Y-%m-%dT%H:%M:%S%.3f%:z"] {
+        cols.push(u.format(f).to_string());
+        cols.push(l.format(f).to_string());
+    }
+    cols.push(u.timestamp_millis().to_string());
+    cols.push(format!("{} {} {} {} {} {} {:?}", l.year(), l.month(), l.day(), l.hour(), l.minute(), l.second(), l.weekday()));
+    cols.push(l.date_naive().to_string());
+    cols.push(format!("{}|{:?}|{}|{:?}", u, u, l.naive_local(), l.date_naive()));
+    cols
+}
+
+#[test]
+fn instants_in_five_zones() {
+    let all = rows("T");
+    assert_eq!(all.len(), 90);
+    let mut wrong: i64 = 0;
+    for row in &all {
+        set_zone(row[1].as_str());
+        let got = instant_columns(num(row[2].as_str()), num(row[3].as_str()) as u32);
+        for i in 0..got.len() {
+            if got[i] != row[4 + i] {
+                wrong += 1;
+                if wrong < 8 {
+                    println!("{} {} column {}: {} not {}", row[1], row[2], i, got[i], row[4 + i]);
+                }
+            }
+        }
+    }
+    assert_eq!(wrong, 0);
+}
+
+fn local_line(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> String {
+    let one = match Local.with_ymd_and_hms(y, mo, d, h, mi, 12).single() {
+        Some(t) => format!("{} {}", t.timestamp(), t.to_rfc3339()),
+        None => "none".to_string(),
+    };
+    let early = match Local.with_ymd_and_hms(y, mo, d, h, mi, 12).earliest() {
+        Some(t) => t.timestamp().to_string(),
+        None => "none".to_string(),
+    };
+    let late = match Local.with_ymd_and_hms(y, mo, d, h, mi, 12).latest() {
+        Some(t) => t.timestamp().to_string(),
+        None => "none".to_string(),
+    };
+    format!("{}\t{}\t{}", one, early, late)
+}
+
+#[test]
+fn local_times_with_gaps_and_repeats() {
+    let all = rows("L");
+    assert_eq!(all.len(), 55);
+    for row in &all {
+        set_zone(row[1].as_str());
+        let mut p: Vec<i64> = Vec::new();
+        for part in row[2].split(" ") {
+            p.push(num(part));
+        }
+        let got = local_line(p[0] as i32, p[1] as u32, p[2] as u32, p[3] as u32, p[4] as u32);
+        assert_eq!(got, format!("{}\t{}\t{}", row[3], row[4], row[5]), "{} {}", row[1], row[2]);
+    }
+}
+
+#[test]
+fn rfc3339_texts() {
+    let all = rows("R");
+    assert_eq!(all.len(), 19);
+    for row in &all {
+        let got = match DateTime::parse_from_rfc3339(row[1].as_str()) {
+            Ok(t) => format!("{} {} {}", t.timestamp(), t.timestamp_millis(), t.to_rfc3339()),
+            Err(_) => "none".to_string(),
+        };
+        assert_eq!(got, row[2], "{}", row[1]);
+    }
+}
+
+#[test]
+fn naive_and_patterned_texts() {
+    for row in &rows("N") {
+        let got = match NaiveDateTime::parse_from_str(row[1].as_str(), row[2].as_str()) {
+            Ok(t) => format!("{} {}", t.and_utc().timestamp(), t),
+            Err(_) => "none".to_string(),
+        };
+        assert_eq!(got, row[3], "{}", row[1]);
+    }
+    for row in &rows("D") {
+        let got = match NaiveDate::parse_from_str(row[1].as_str(), "%Y-%m-%d") {
+            Ok(d) => d.to_string(),
+            Err(_) => "none".to_string(),
+        };
+        assert_eq!(got, row[2], "{}", row[1]);
+    }
+    for row in &rows("Z") {
+        let got = match chrono::DateTime::parse_from_str(row[1].as_str(), "%Y-%m-%dT%H:%M:%S%z") {
+            Ok(t) => format!("{} {}", t.timestamp(), t.to_rfc3339()),
+            Err(e) => "none".to_string(),
+        };
+        assert_eq!(got, row[2], "{}", row[1]);
+    }
+}
+
+#[test]
+fn durations() {
+    let base = DateTime::<Utc>::from_timestamp(1790000000, 250000000).unwrap();
+    let all = rows("S");
+    assert_eq!(all.len(), 15);
+    for row in &all {
+        let d = chrono::Duration::milliseconds(num(row[1].as_str()));
+        let moved = base + d;
+        let back = base.signed_duration_since(moved);
+        let got = format!("{}\t{}\t{}\t{}\t{}\t{}\t{}", d.num_seconds(), d.num_milliseconds(), d.num_minutes(), d.num_hours(), d.num_days(), moved.to_rfc3339(), back.num_milliseconds());
+        assert_eq!(got, format!("{}\t{}\t{}\t{}\t{}\t{}\t{}", row[2], row[3], row[4], row[5], row[6], row[7], row[8]));
+    }
+}
+
+#[test]
+fn dates() {
+    let all = rows("A");
+    assert_eq!(all.len(), 8);
+    for row in &all {
+        let d = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap() + ChronoDuration::days(num(row[1].as_str()));
+        let got = format!("{}\t{}\t{}\t{}\t{:?}\t{}\t{}\t{}", d, d.pred_opt().unwrap(), d.checked_sub_days(Days::new(29)).unwrap(), d + Days::new(31), d.weekday(), d.ordinal(),
+            (d - NaiveDate::from_ymd_opt(2000, 3, 1).unwrap()).num_days(), d.and_hms_opt(23, 59, 59).unwrap().and_utc().timestamp());
+        assert_eq!(got, format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", row[2], row[3], row[4], row[5], row[6], row[7], row[8], row[9]));
+    }
+}
+
+#[test]
+fn fixed_offset() {
+    let f = chrono::FixedOffset::east_opt(2 * 3600).unwrap().with_ymd_and_hms(2026, 11, 12, 0, 30, 0).unwrap();
+    let row = rows("F")[0].clone();
+    assert_eq!(format!("{}\t{}\t{}\t{:?}", f.timestamp_millis(), f.to_rfc3339(), f, f), format!("{}\t{}\t{}\t{}", row[1], row[2], row[3], row[4]));
+}
+
+// Shapes that UltraTerm's modules use.
+fn window_bounds<Tz: chrono::TimeZone>(now: &chrono::DateTime<Tz>) -> Result<(i64, i64), String> {
+    let naive_now = now.naive_local();
+    let midnight = naive_now.date().and_hms_opt(0, 0, 0).ok_or("no midnight".to_string())?;
+    let (start, end) = (midnight, midnight + chrono::Days::new(1));
+    let date = naive_now.date() - chrono::Days::new(3);
+    assert!(date.weekday() != naive_now.date().weekday());
+    assert!(start <= naive_now);
+    let to_ms = |n: chrono::NaiveDateTime| {
+        now.timezone()
+            .from_local_datetime(&n)
+            .earliest()
+            .map(|d| d.timestamp_millis())
+            .ok_or("no such local time".to_string())
+    };
+    Ok((to_ms(start)?, to_ms(end)?))
+}
+
+fn newer(now: DateTime<Utc>, value: Option<&str>) -> bool {
+    value
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .is_some_and(|checked| {
+            let age = now.signed_duration_since(checked);
+            age >= chrono::Duration::zero() && age < chrono::Duration::minutes(10)
+        })
+}
+
+#[test]
+fn shapes_in_use() {
+    set_zone("Europe/Berlin");
+    let now = Local::now();
+    let (start, end) = window_bounds(&now).unwrap();
+    assert!(start <= now.timestamp_millis() && now.timestamp_millis() < end);
+    let at = chrono::Local.with_ymd_and_hms(2026, 10, 8, 0, 40, 12).unwrap();
+    assert_eq!(at.format("%H:%M").to_string(), "00:40");
+    let fixed = DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z").unwrap().with_timezone(&Utc);
+    assert!(newer(fixed + chrono::Duration::minutes(5), Some("2030-01-01T00:00:00Z")));
+    assert!(!newer(fixed + chrono::Duration::minutes(15), Some("2030-01-01T00:00:00Z")));
+    assert!(fixed > at.with_timezone(&Utc) && at.with_timezone(&Utc) < fixed);
+    let mut later = fixed;
+    later += chrono::Duration::days(1);
+    assert!(later > fixed && later <= fixed + chrono::Duration::seconds(86400) && later.min(fixed) == fixed);
+    assert_eq!((later - fixed).num_hours(), 24);
+    let today = now.date_naive();
+    let min_date = today - ChronoDuration::days(14);
+    assert!(today >= min_date && today <= today + ChronoDuration::days(1));
+    assert_eq!((today - min_date).num_days().max(0), 14);
+    assert_eq!(today.pred_opt().and_then(|d| d.checked_sub_days(chrono::Days::new(6))).is_some(), true);
+    let naive = chrono::NaiveDateTime::parse_from_str("2026-10-08 00:40:12", "%Y-%m-%d %H:%M:%S").ok().unwrap();
+    assert_eq!(chrono::Local.from_local_datetime(&naive).single().map(|t| t.timestamp()), Some(at.timestamp()));
+    assert_eq!(chrono::TimeZone::from_local_datetime(&chrono::Local, &naive).single().unwrap().timestamp(), at.timestamp());
+    assert_eq!(chrono::TimeZone::timestamp_opt(&chrono::Local, at.timestamp(), 0).single().unwrap().hour(), 0);
+    assert_eq!(naive.and_local_timezone(Local).earliest().map(|t| t.timestamp()), Some(at.timestamp()));
+    assert_eq!(chrono::DateTime::from_timestamp(5, 0).unwrap().to_rfc3339(), "1970-01-01T00:00:05+00:00");
+    assert!(chrono::DateTime::from_timestamp_millis(-1).map(|t| t.to_rfc3339()).unwrap() == "1969-12-31T23:59:59.999+00:00");
+    let stamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    assert!(stamp.ends_with("Z") && stamp.len() == 20);
+    assert!(Utc::now().timestamp_millis() > 1700000000000);
+}
+
+#[test]
+fn system_time_and_keys() {
+    use std::collections::BTreeMap;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    let later = UNIX_EPOCH + Duration::new(1790000000, 250000000);
+    assert_eq!(DateTime::<Utc>::from(later).to_rfc3339(), "2026-09-21T14:13:20.250+00:00");
+    let before = UNIX_EPOCH - Duration::from_millis(1500);
+    assert_eq!(DateTime::<Utc>::from(before).to_rfc3339(), "1969-12-31T23:59:58.500+00:00");
+    let now = Utc::now().timestamp();
+    assert!((DateTime::<Utc>::from(SystemTime::now()).timestamp() - now).abs() <= 1);
+    let mut days: BTreeMap<NaiveDate, f64> = BTreeMap::new();
+    let first = NaiveDate::from_ymd_opt(2026, 11, 2).unwrap();
+    for (date, cost) in [(first + Days::new(1), 2.0), (first, 1.0), (first + Days::new(1), 3.0)] {
+        *days.entry(date).or_insert(0.0) += cost;
+    }
+    assert_eq!(format!("{:?}", days), "{2026-11-02: 1.0, 2026-11-03: 5.0}");
+    assert_eq!(format!("[{:>12}] [{:<12}]", first, first), "[2026-11-02] [2026-11-02]");
+    assert_eq!(format!("[{:>6}]", first.format("%d")), "[    02]");
+    let why: Box<dyn std::error::Error> = Box::new(NaiveDate::parse_from_str("x", "%Y-%m-%d").unwrap_err());
+    assert!(!why.to_string().is_empty());
+}

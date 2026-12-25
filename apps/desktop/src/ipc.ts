@@ -1,5 +1,4 @@
-import { invoke as tauriInvoke } from "@tauri-apps/api/core";
-import { listen, type Event, type UnlistenFn } from "@tauri-apps/api/event";
+import { invoke as platformInvoke, listen, type Event, type UnlistenFn } from "./lib/platform";
 import { wrapIpcForMirror } from "./lib/nativeMirror";
 import { mapProStatus, PRO_STATUS_EVENT, type ProState, type ProStatus } from "./lib/proStatus";
 
@@ -7,7 +6,7 @@ export type { ProState, ProStatus };
 
 // Mirror builds route every app command through the mirror wrapper (license
 // simulation + suppression); consumer builds pass straight through.
-const invoke = wrapIpcForMirror(tauriInvoke);
+const invoke = wrapIpcForMirror(platformInvoke);
 
 export type Engine = "whisper" | "fluidaudio";
 

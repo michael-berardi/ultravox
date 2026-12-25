@@ -14,7 +14,7 @@ function harness(options: {
   install?: (info: UpdateInfo) => Promise<void>;
   checkFails?: boolean;
   blockedReason?: string;
-  /** Native notice gate; default: show once per version per day like update.rs. */
+  /** Native notice gate; default: show once per version per day like update.clack. */
   claimNotice?: (version: string) => Promise<UpdateNotice>;
 } = {}) {
   const timers: { run: () => void; ms: number }[] = [];

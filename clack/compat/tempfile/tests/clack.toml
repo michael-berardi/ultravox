@@ -1,0 +1,6 @@
+[package]
+name = "tempfile_tests"
+version = "1.0.0"
+
+[dependencies]
+tempfile = { path = ".." }

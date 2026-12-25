@@ -1,0 +1,233 @@
+use super::*;
+
+fn nib(c: u8) -> u8 {
+    if c >= 97 {
+        c - 87
+    } else {
+        c - 48
+    }
+}
+
+// Lower-case hex to bytes.
+fn h(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i + 1 < b.len() {
+        out.push(nib(b[i]) * 16 + nib(b[i + 1]));
+        i += 2;
+    }
+    out
+}
+
+fn hex(data: &Vec<u8>) -> String {
+    std::encoding::hex::encode(data)
+}
+
+// A copy with one bit of byte `at` turned over.
+fn flip(data: &Vec<u8>, at: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < data.len() {
+        if i == at {
+            out.push(data[i] ^ 1u8);
+        } else {
+            out.push(data[i]);
+        }
+        i += 1;
+    }
+    out
+}
+
+fn signs(seed: &str, public_key: &str, message: &str, signature: &str) {
+    let m = h(message);
+    let pk = ed25519_public_key(&h(seed)).unwrap();
+    let sig = ed25519_sign(&h(seed), &m).unwrap();
+    assert_eq!(hex(&pk), public_key);
+    assert_eq!(hex(&sig), signature);
+    assert!(ed25519_verify(&pk, &m, &sig));
+    let mut i: usize = 0;
+    while i < 64 {
+        assert!(!ed25519_verify(&pk, &m, &flip(&sig, i)));
+        i += 1;
+    }
+    i = 0;
+    while i < 32 {
+        assert!(!ed25519_verify(&flip(&pk, i), &m, &sig));
+        i += 1;
+    }
+    i = 0;
+    while i < m.len() {
+        assert!(!ed25519_verify(&pk, &flip(&m, i), &sig));
+        i += 1;
+    }
+}
+
+#[test]
+fn ed25519_rfc_8032() {
+    signs("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", "", "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b");
+    signs("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb", "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c", "72", "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00");
+    signs("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7", "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025", "af82", "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a");
+    signs("833fe62409237b9d62ec77587520911e9a759cec1d19755b7da901b96dca3d42", "ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf", "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f", "dc2a4459e7369633a52b1bf277839a00201009a3efbf3ecb69bea2186c26b58909351fc9ac90b3ecfdfbc7c66431e0303dca179c138ac17ad9bef1177331a704");
+}
+
+#[test]
+fn ed25519_refuses_an_s_that_is_not_reduced() {
+    // RFC 8032 test 1 with the group order added to S: the same equation holds, the encoding does not.
+    let pk = h("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+    let sig = h("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b");
+    let order = h("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010");
+    let mut bad: Vec<u8> = Vec::new();
+    let mut carry: u32 = 0;
+    let mut i: usize = 0;
+    while i < 64 {
+        if i < 32 {
+            bad.push(sig[i]);
+        } else {
+            let sum = sig[i] as u32 + order[i - 32] as u32 + carry;
+            bad.push((sum % 256) as u8);
+            carry = sum / 256;
+        }
+        i += 1;
+    }
+    assert!(!ed25519_verify(&pk, &h(""), &bad));
+}
+
+#[test]
+fn ed25519_refuses_small_order_keys_and_r() {
+    let small: Vec<&str> = vec!["0100000000000000000000000000000000000000000000000000000000000000", "0000000000000000000000000000000000000000000000000000000000000000", "0000000000000000000000000000000000000000000000000000000000000080", "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05", "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a", "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85", "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa"];
+    let honest_key = ed25519_public_key(&h("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")).unwrap();
+    let zero = "0000000000000000000000000000000000000000000000000000000000000000";
+    for k in small.iter() {
+        for r in small.iter() {
+            let sig = h(format!("{}{}", r, zero).as_str());
+            assert!(!ed25519_verify(&h(k), &h("78"), &sig));
+            assert!(!ed25519_verify(&honest_key, &h("78"), &sig));
+        }
+    }
+}
+
+#[test]
+fn lengths_are_checked() {
+    let k = h("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+    let short = h("00");
+    let empty: Vec<u8> = Vec::new();
+    assert!(ed25519_public_key(&short).is_err());
+    assert!(ed25519_sign(&empty, &empty).is_err());
+    assert!(!ed25519_verify(&short, &empty, &h("00")));
+    assert!(!ed25519_verify(&k, &empty, &k));
+    assert!(x25519_public_key(&short).is_err());
+    assert!(x25519(&k, &short).is_err());
+    assert!(x25519(&short, &k).is_err());
+    assert!(chacha20poly1305_seal(&short, &h("000000000000000000000000"), &empty, &empty).is_err());
+    assert!(chacha20poly1305_seal(&k, &short, &empty, &empty).is_err());
+    assert!(chacha20poly1305_open(&k, &short, &empty, &k).is_err());
+    assert!(chacha20poly1305_open(&short, &h("000000000000000000000000"), &empty, &k).is_err());
+    assert!(chacha20poly1305_open(&k, &h("000000000000000000000000"), &empty, &short).is_err());
+}
+
+fn mul(scalar: &str, u: &str, out: &str) {
+    assert_eq!(hex(&x25519(&h(scalar), &h(u)).unwrap()), out);
+}
+
+#[test]
+fn x25519_rfc_7748() {
+    mul("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4", "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c", "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552");
+    mul("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d", "e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493", "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957");
+    let a = h("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+    let b = h("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+    let pa = x25519_public_key(&a).unwrap();
+    let pb = x25519_public_key(&b).unwrap();
+    assert_eq!(hex(&pa), "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+    assert_eq!(hex(&pb), "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+    assert_eq!(hex(&x25519(&a, &pb).unwrap()), "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+    assert_eq!(hex(&x25519(&b, &pa).unwrap()), "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+}
+
+#[test]
+fn x25519_rfc_7748_repeated() {
+    let mut k = h("0900000000000000000000000000000000000000000000000000000000000000");
+    let mut u = h("0900000000000000000000000000000000000000000000000000000000000000");
+    let mut i: usize = 1;
+    while i <= 1000 {
+        let next = x25519(&k, &u).unwrap();
+        u = k;
+        k = next;
+        if i == 1 {
+            assert_eq!(hex(&k), "422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079");
+        }
+        i += 1;
+    }
+    assert_eq!(hex(&k), "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51");
+}
+
+#[test]
+fn x25519_refuses_small_order_peers() {
+    let secret = h("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+    let peers: Vec<&str> = vec!["0000000000000000000000000000000000000000000000000000000000000000", "0100000000000000000000000000000000000000000000000000000000000000", "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800", "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157", "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "0000000000000000000000000000000000000000000000000000000000000080"];
+    for p in peers.iter() {
+        assert!(x25519(&secret, &h(p)).is_err());
+    }
+}
+
+const KEY: &str = "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f";
+const NONCE: &str = "070000004041424344454647";
+const AAD: &str = "50515253c0c1c2c3c4c5c6c7";
+
+#[test]
+fn chacha20poly1305_rfc_8439() {
+    let plain: Vec<u8> = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.".bytes();
+    let sealed = chacha20poly1305_seal(&h(KEY), &h(NONCE), &h(AAD), &plain).unwrap();
+    assert_eq!(hex(&sealed), "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691");
+    assert_eq!(hex(&chacha20poly1305_open(&h(KEY), &h(NONCE), &h(AAD), &sealed).unwrap()), hex(&plain));
+    let mut i: usize = 0;
+    while i < sealed.len() {
+        assert!(chacha20poly1305_open(&h(KEY), &h(NONCE), &h(AAD), &flip(&sealed, i)).is_err());
+        i += 1;
+    }
+    i = 0;
+    while i < 32 {
+        assert!(chacha20poly1305_open(&flip(&h(KEY), i), &h(NONCE), &h(AAD), &sealed).is_err());
+        i += 1;
+    }
+    i = 0;
+    while i < 12 {
+        assert!(chacha20poly1305_open(&h(KEY), &flip(&h(NONCE), i), &h(AAD), &sealed).is_err());
+        assert!(chacha20poly1305_open(&h(KEY), &h(NONCE), &flip(&h(AAD), i), &sealed).is_err());
+        i += 1;
+    }
+    let empty: Vec<u8> = Vec::new();
+    let tag = chacha20poly1305_seal(&h(KEY), &h(NONCE), &empty, &empty).unwrap();
+    assert_eq!(tag.len(), 16);
+    assert!(chacha20poly1305_open(&h(KEY), &h(NONCE), &empty, &tag).unwrap().is_empty());
+}
+
+fn verdict(public_key: &str, message: &str, signature: &str, accepted: bool) {
+    assert_eq!(ed25519_verify(&h(public_key), &h(message), &h(signature)), accepted);
+}
+
+// Values made with ed25519-dalek 2.2.0 (verify_strict), curve25519-dalek 4.1.3 and ring 0.17.14.
+#[test]
+fn same_values_as_the_rust_crates() {
+    signs("3c3c6c99f4ec074399134ef3b724b8d9bbbeb320f7c66cf097308dba9e25acda", "fa5af6051743eb13c3e9f19f32a54c67c38bcc502bbecd65cb613dfec9b4966b", "d0499280920445a59914f396990407dcfa8b6d46c69b8f524750a37a94a402d1bb", "647180d1ea5c6918025618a477422b470d5094d9c5c609d01ef757a05c3d8f4afda6acda03edc49c319210399fe4baedc5ea0514b5e87d6f93fae09c74927e0f");
+    verdict("0100000000000000000000000000000000000000000000000000000000000000", "78", "01000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", false);
+    verdict("b7307faae5b51d6df01d45d6fafe3d0f13fedeeb675d31ffaba22b5cf038cc4b", "84c42e53", "9416391f7d36a8c20835127c6ce2a2a70c11f85ebd5b3e86bfb1f705941d7524c1c64e87d039eb5a94161a51756d9a592cfc0ef44a0eca7cc385bbe1c2ffca08", true);
+    verdict("881666d6514d3c1ae00b979ff166550575fcd42aca1906c5377aa0b45f858b75", "44b755a7d58a", "7710c17e75eb0453db3f38c08b51db4b17f5500ac47b97a8a7813ce867c50fcfea92259ac1d156133fc520dabd7ec13446cf454b078ff3d561a6c17c311c9d03", true);
+    verdict("bf4c2a8e54a79632450cac2d8cb1468eec0cb429d8fcf1a394ea8ac5d4481a8d", "9e", "713841155fa681f4551d101c238861382d2e1f4f637ee6b04c8b89fa58e45cf0ba7f272dc246076ff47d167fbbd5df1a5e9900c9017140820294ce958eeaa204", false);
+    verdict("676152e261e8c9c74ff3cbabde14f7c74f4ff2c951807c2cf7ab343134712b42", "14af", "88572059aefafdae3a1e1ab4ecbaafe189408d4df6498d2a76a383e9ca64a102f7ab0159e9612cd838ab31eb80f9d395e9ac8b7041285b7a4b5bcb9ec78eec0f", false);
+    assert_eq!(hex(&x25519_public_key(&h("e2450dfcea521d4d565066039c738abbb338bf2fca95a8c055c4078b39a19729")).unwrap()), "40bf79b990ebde7f47ddcaa4957f5fd4c07d57a02f376c4e4795b8049ebd284b");
+    mul("e2450dfcea521d4d565066039c738abbb338bf2fca95a8c055c4078b39a19729", "81516e8d53f8afb01f3c576d73ef5268ad8ca739be2eedd1ba60890c9d949f6a", "85bd788ab7843e01bf7dafacc9ec878d342dd7d539c419c2c480db2876926c4a");
+    mul("451b17fe646ce6fb39c5e65cd3a610d7699cef5db9b85ef88c9ce64f495a887c", "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa", "b8bf6f4e9e2469f9b8296f7ba5e30cd70162cedee4aa5502b7a5e9dbce33bc71");
+    let sealed = chacha20poly1305_seal(&h("083b653ea3137c270f1cc431a63dfc5913a907a442ab7ef5f5dda734a59f70da"), &h("b9a9b7dca67f27ae7c105b05"), &h("5efd038b1161db7e215c265941e594598fe6cd277e1513ac001f435c385d6f071d"), &h("23913d14e605d0e633a7f523deb91353f877c34b3759e5821a7100384c2808648a75f775f2415d5ca0a62b593574e680ca1531ce023ef0d7365a86141d4241e7a88b84542b98")).unwrap();
+    assert_eq!(hex(&sealed), "5c2aaa0396bb4c651ca406389c42e21f2ce65b2c416b4dee4e0e22892a79594ad8fb72df0cc9e176d78a6223052b077788fa0c1fe8fae1e1a1cd04b6e3b39a66af721c509e8a367a63df5400791ea4d405f977508d0e");
+}
+
+#[test]
+fn wipe_clears_the_secret() {
+    let mut secret = h("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+    wipe(&mut secret);
+    assert_eq!(hex(&secret), "0000000000000000000000000000000000000000000000000000000000000000");
+    let mut empty: Vec<u8> = Vec::new();
+    wipe(&mut empty);
+    assert!(empty.is_empty());
+}

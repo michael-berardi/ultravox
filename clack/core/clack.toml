@@ -1,0 +1,14 @@
+[package]
+name = "ultravox_core"
+version = "0.14.0"
+description = "UltraVox's core: audio, transcription, config, history, model catalog."
+
+[dependencies]
+uvnative = { path = "../../native" }
+uuid = { path = "../compat/uuid" }
+chrono = { path = "../compat/chrono" }
+rusqlite = { path = "../compat/rusqlite" }
+toml = { path = "../compat/toml" }
+hound = { path = "../compat/hound" }
+ring = { path = "../compat/ring" }
+reqwest = { path = "../compat/reqwest" }

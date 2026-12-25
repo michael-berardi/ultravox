@@ -1,0 +1,8 @@
+[package]
+name = "ed25519_dalek_tests"
+version = "0.1.0"
+
+[dependencies]
+ed25519_dalek = { path = ".." }
+ring = { path = "../../ring" }
+syscrypto = { path = "../../../library/syscrypto" }

@@ -1,0 +1,262 @@
+extern "C" {
+    #[axiom]
+    fn uvk_decode_to_wav(source: &str, dest: &str, ms: &mut i64, msg: &mut String) -> i64;
+    #[axiom]
+    fn uvk_prepare_audio(source: &str, out: &mut String, msg: &mut String) -> i64;
+    #[axiom]
+    fn uvk_release_audio(prepared: &str, source: &str);
+    #[axiom]
+    fn uvk_devices(count: &mut i64, msg: &mut String) -> i64;
+    #[axiom]
+    fn uvk_device(i: i64, id: &mut String, name: &mut String) -> bool;
+    #[axiom]
+    fn uvk_devices_free();
+    #[axiom]
+    fn uvk_devices_generation() -> i64;
+    #[axiom]
+    fn uvk_recorder_new() -> i64;
+    #[axiom]
+    fn uvk_recorder_free(r: i64);
+    #[axiom]
+    fn uvk_recorder_start(r: i64, path: &str, device: &str, rate: i64, channels: i64, start_ms: &mut i64, msg: &mut String) -> i64;
+    #[axiom]
+    fn uvk_recorder_stop(r: i64, start_ms: &mut i64, duration_ms: &mut i64, msg: &mut String) -> i64;
+    #[axiom]
+    fn uvk_recorder_is_recording(r: i64) -> bool;
+    #[axiom]
+    fn uvk_recorder_level(r: i64) -> f64;
+    #[axiom]
+    fn uvk_speech_library_dir(dir: &str);
+    #[axiom]
+    fn uvk_speech_installed(models: &str) -> bool;
+    #[axiom]
+    fn uvk_speech_prepare(models: &str, msg: &mut String) -> i64;
+    #[axiom]
+    fn uvk_transcribe(models: &str, path: &str, id: &str, out: &mut String, msg: &mut String) -> i64;
+    #[axiom]
+    fn uvk_speech_cancel(id: &str);
+    #[axiom]
+    fn uvk_explain_empty(path: &str, out: &mut String);
+    #[axiom]
+    fn uvk_speech_unload();
+    #[axiom]
+    fn uvk_unpack(archive: &str, dir: &str, names: &str, msg: &mut String) -> i64;
+}
+
+pub const SILENT_INPUT: i64 = 2;
+pub const ALREADY_RECORDING: i64 = 7;
+pub const NOT_RECORDING: i64 = 8;
+pub const CANCELLED: i64 = 25;
+
+/// `code` is one of the UV_ERR_ numbers of uv_native.h; `message` is what the app shows.
+pub struct Error {
+    pub code: i64,
+    pub message: String,
+}
+
+fn done(code: i64, msg: &String) -> Result<(), Error> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(Error {
+            code: code, message: msg.clone()
+        })
+    }
+}
+
+/// Decodes any supported audio or video file into a new 16 kHz mono WAV at `dest` and returns its length in ms.
+pub fn decode_to_wav(source: &str, dest: &str) -> Result<i64, Error> {
+    let mut ms: i64 = 0;
+    let mut msg = String::new();
+    let code = unsafe {
+        uvk_decode_to_wav(source, dest, &mut ms, &mut msg)
+    };
+    done(code, &msg)?;
+    Ok(ms)
+}
+
+/// The path of an engine-ready WAV: `source` itself, or a private temporary file. Give it to `release_audio` when done.
+pub fn prepare_audio(source: &str) -> Result<String, Error> {
+    let mut out = String::new();
+    let mut msg = String::new();
+    let code = unsafe {
+        uvk_prepare_audio(source, &mut out, &mut msg)
+    };
+    done(code, &msg)?;
+    Ok(out)
+}
+
+/// Deletes the temporary file of `prepare_audio`, never the source.
+pub fn release_audio(prepared: &str, source: &str) {
+    unsafe {
+        uvk_release_audio(prepared, source)
+    };
+}
+
+pub struct Device {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// The microphones. Records nothing and asks for no permission.
+pub fn devices() -> Result<Vec<Device>, Error> {
+    let mut count: i64 = 0;
+    let mut msg = String::new();
+    let code = unsafe {
+        uvk_devices(&mut count, &mut msg)
+    };
+    done(code, &msg)?;
+    let mut all: Vec<Device> = Vec::new();
+    let mut i: i64 = 0;
+    while i < count {
+        let mut id = String::new();
+        let mut name = String::new();
+        let is_default = unsafe {
+            uvk_device(i, &mut id, &mut name)
+        };
+        all.push(Device {
+            id: id, name: name, is_default: is_default
+        });
+        i += 1;
+    }
+    unsafe {
+        uvk_devices_free()
+    };
+    Ok(all)
+}
+
+/// Grows whenever a microphone appears or disappears or the default one changes.
+pub fn devices_generation() -> i64 {
+    unsafe {
+        uvk_devices_generation()
+    }
+}
+
+pub struct Recording {
+    pub start_time_ms: i64,
+    pub duration_ms: i64,
+}
+
+/// One microphone recording at a time. Call `close` when done with it.
+pub struct Recorder {
+    pub handle: i64,
+}
+
+pub fn recorder() -> Recorder {
+    let handle = unsafe {
+        uvk_recorder_new()
+    };
+    Recorder {
+        handle: handle
+    }
+}
+
+impl Recorder {
+    /// Records to a mono float WAV at `path`. `device` is an id, a name, or "" for the default. Returns the start time in ms.
+    pub fn start(&self, path: &str, device: &str, rate: i64, channels: i64) -> Result<i64, Error> {
+        let mut start: i64 = 0;
+        let mut msg = String::new();
+        let code = unsafe {
+            uvk_recorder_start(self.handle, path, device, rate, channels, &mut start, &mut msg)
+        };
+        done(code, &msg)?;
+        Ok(start)
+    }
+    /// Ends the recording. What was recorded before a device disappeared is kept.
+    pub fn stop(&self) -> Result<Recording, Error> {
+        let mut start: i64 = 0;
+        let mut length: i64 = 0;
+        let mut msg = String::new();
+        let code = unsafe {
+            uvk_recorder_stop(self.handle, &mut start, &mut length, &mut msg)
+        };
+        done(code, &msg)?;
+        Ok(Recording {
+            start_time_ms: start, duration_ms: length
+        })
+    }
+    /// False as soon as the recording ended by itself.
+    pub fn is_recording(&self) -> bool {
+        unsafe {
+            uvk_recorder_is_recording(self.handle)
+        }
+    }
+    /// 0 to 1.
+    pub fn level(&self) -> f64 {
+        unsafe {
+            uvk_recorder_level(self.handle)
+        }
+    }
+    pub fn close(self) {
+        unsafe {
+            uvk_recorder_free(self.handle)
+        };
+    }
+}
+
+/// Folder of the two Phonon-2 libraries for builds outside an app bundle.
+pub fn speech_library_dir(dir: &str) {
+    unsafe {
+        uvk_speech_library_dir(dir)
+    };
+}
+
+pub fn speech_installed(models: &str) -> bool {
+    unsafe {
+        uvk_speech_installed(models)
+    }
+}
+
+/// Loads the engine now, so the first dictation does not wait for it.
+pub fn speech_prepare(models: &str) -> Result<(), Error> {
+    let mut msg = String::new();
+    let code = unsafe {
+        uvk_speech_prepare(models, &mut msg)
+    };
+    done(code, &msg)
+}
+
+/// The text of a media file. `id` names the run for `speech_cancel`; it may be "".
+pub fn transcribe(models: &str, path: &str, id: &str) -> Result<String, Error> {
+    let mut out = String::new();
+    let mut msg = String::new();
+    let code = unsafe {
+        uvk_transcribe(models, path, id, &mut out, &mut msg)
+    };
+    done(code, &msg)?;
+    Ok(out)
+}
+
+pub fn speech_cancel(id: &str) {
+    unsafe {
+        uvk_speech_cancel(id)
+    };
+}
+
+/// Why a file gave no text, in plain words.
+pub fn explain_empty(path: &str) -> String {
+    let mut out = String::new();
+    unsafe {
+        uvk_explain_empty(path, &mut out)
+    };
+    out
+}
+
+pub fn speech_unload() {
+    unsafe {
+        uvk_speech_unload()
+    };
+}
+
+/// Unpacks a .tar.zst that holds nothing but regular files with these names into the existing folder `dir`.
+pub fn unpack_model(archive: &str, dir: &str, names: &[&str]) -> Result<(), Error> {
+    let mut msg = String::new();
+    let code = unsafe {
+        uvk_unpack(archive, dir, names.join("\n").as_str(), &mut msg)
+    };
+    done(code, &msg)
+}
+
+#[cfg(test)]
+mod tests;

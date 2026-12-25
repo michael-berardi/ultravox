@@ -1,0 +1,10 @@
+[package]
+name = "desktop"
+version = "0.1.0"
+description = "The desktop names that UltraTerm's code calls, on Bezel."
+
+[dependencies]
+
+[build]
+c_sources = ["c/desktop.c"]
+macos_frameworks = ["Foundation"]

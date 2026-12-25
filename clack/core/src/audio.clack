@@ -1,0 +1,423 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use uuid::Uuid;
+
+/// Errors from the audio recording subsystem.
+#[derive(Debug)]
+pub enum AudioError {
+    PermissionDenied,
+    SilentInput,
+    DeviceUnavailable,
+    Device(String),
+    Startup(String),
+    Stream(String),
+    AlreadyRecording,
+    NotRecording,
+    Format(String),
+    Io(std::io::Error),
+}
+impl std::fmt::Display for AudioError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PermissionDenied => write!(f, "permission denied"),
+            Self::SilentInput => write!(f, "no audio was captured; check that the microphone is selected and not muted"),
+            Self::DeviceUnavailable => write!(f, "device unavailable"),
+            Self::Device(field0) => write!(f, "audio device error: {field0}"),
+            Self::Startup(field0) => write!(f, "audio startup error: {field0}"),
+            Self::Stream(field0) => write!(f, "audio stream error: {field0}"),
+            Self::AlreadyRecording => write!(f, "recording already in progress"),
+            Self::NotRecording => write!(f, "not recording"),
+            Self::Format(field0) => write!(f, "audio format error: {field0}"),
+            Self::Io(field0) => write!(f, "IO error: {field0}"),
+        }
+    }
+}
+impl std::error::Error for AudioError {}
+impl From<std::io::Error> for AudioError {
+    fn from(value: std::io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+/// Configuration for an audio input capture session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioInputConfig {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub sample_format: SampleFormat,
+    pub device_id: Option<String>,
+}
+
+impl Default for AudioInputConfig {
+    fn default() -> Self {
+        Self {
+            sample_rate: 16_000,
+            channels: 1,
+            sample_format: SampleFormat::I16,
+            device_id: None,
+        }
+    }
+}
+
+/// Audio sample format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SampleFormat {
+    I16,
+    F32,
+}
+
+/// Handle to an active recording session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioRecording {
+    pub id: String,
+    pub output_path: PathBuf,
+    pub start_time_ms: u64,
+    pub duration_ms: Option<u64>,
+}
+
+/// Abstraction over a platform audio recorder.
+pub trait AudioBackend: Send + Sync {
+    /// List available input devices.
+    async fn list_devices(&self) -> Result<Vec<AudioDeviceInfo>, AudioError>;
+
+    /// Start recording to the given path with the supplied configuration.
+    async fn start_recording(
+        &mut self,
+        config: AudioInputConfig,
+        output_path: PathBuf,
+    ) -> Result<AudioRecording, AudioError>;
+
+    /// Stop the current recording and return the completed recording metadata.
+    async fn stop_recording(&mut self) -> Result<AudioRecording, AudioError>;
+
+    /// Whether the backend is currently recording.
+    fn is_recording(&self) -> bool;
+}
+
+/// Metadata for a discovered audio input device.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// A stub audio backend that records no real audio but satisfies the trait.
+#[derive(Debug, Default)]
+pub struct StubAudioBackend {
+    recording: Option<AudioRecording>,
+}
+
+impl AudioBackend for StubAudioBackend {
+    async fn list_devices(&self) -> Result<Vec<AudioDeviceInfo>, AudioError> {
+        Ok(vec![AudioDeviceInfo {
+            id: "default".to_string(),
+            name: "System Default".to_string(),
+            is_default: true,
+        }])
+    }
+
+    async fn start_recording(
+        &mut self,
+        _config: AudioInputConfig,
+        output_path: PathBuf,
+    ) -> Result<AudioRecording, AudioError> {
+        if self.recording.is_some() {
+            return Err(AudioError::AlreadyRecording);
+        }
+        let recording = AudioRecording {
+            id: "stub-recording".to_string(),
+            output_path,
+            start_time_ms: 0,
+            duration_ms: None,
+        };
+        self.recording = Some(recording.clone());
+        Ok(recording)
+    }
+
+    async fn stop_recording(&mut self) -> Result<AudioRecording, AudioError> {
+        match self.recording.take() {
+            Some(mut rec) => {
+                rec.duration_ms = Some(0);
+                Ok(rec)
+            }
+            None => Err(AudioError::NotRecording),
+        }
+    }
+
+    fn is_recording(&self) -> bool {
+        self.recording.is_some()
+    }
+}
+
+/// Derive a recording ID from the output path file stem when it is a valid UUID.
+/// Falls back to a freshly generated UUID so callers always get a usable ID.
+fn recording_id_from_output_path(output_path: &PathBuf) -> String {
+    output_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or_else(Uuid::new_v4)
+        .to_string()
+}
+
+/// What the native layer (native/) reports, as an error. Its text already has the words that Display adds.
+pub(crate) fn native_error(error: uvnative::Error) -> AudioError {
+    let rest = |start: &str| error.message.strip_prefix(start).unwrap_or(&error.message).to_string();
+    match error.code {
+        uvnative::SILENT_INPUT => AudioError::SilentInput,
+        uvnative::ALREADY_RECORDING => AudioError::AlreadyRecording,
+        uvnative::NOT_RECORDING => AudioError::NotRecording,
+        4 => AudioError::Device(rest("audio device error: ")),
+        5 => AudioError::Startup(rest("audio startup error: ")),
+        6 => AudioError::Stream(rest("audio stream error: ")),
+        10 => AudioError::Io(std::io::Error::other(rest("IO error: "))),
+        _ => AudioError::Format(rest("audio format error: ")),
+    }
+}
+
+/// The microphone, recorded by native/c/recorder.c and native/c/coreaudio.m. The name is the one it had with cpal.
+pub struct CpalAudioBackend {
+    recorder: uvnative::Recorder,
+    active: Option<AudioRecording>,
+}
+
+impl CpalAudioBackend {
+    pub fn new() -> Self {
+        Self {
+            recorder: uvnative::recorder(),
+            active: None,
+        }
+    }
+
+    /// Return the current microphone input level as a normalized value in [0, 1].
+    ///
+    /// The value is lock-free and updated from the live input callback. It
+    /// reports 0 when the backend is not recording.
+    pub fn current_input_level(&self) -> f32 {
+        if !self.is_recording() {
+            return 0.0;
+        }
+        self.recorder.level() as f32
+    }
+}
+
+impl Default for CpalAudioBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for CpalAudioBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CpalAudioBackend {{ active: {:?} }}", self.active)
+    }
+}
+
+/// Dropping the backend asks a running recording to end.
+impl Drop for CpalAudioBackend {
+    fn drop(&mut self) {
+        uvnative::Recorder { handle: self.recorder.handle }.close();
+    }
+}
+
+impl AudioBackend for CpalAudioBackend {
+    async fn list_devices(&self) -> Result<Vec<AudioDeviceInfo>, AudioError> {
+        let devices = uvnative::devices().map_err(|e| native_error(e))?;
+        Ok(devices
+            .into_iter()
+            .map(|device| AudioDeviceInfo {
+                id: device.id,
+                name: device.name,
+                is_default: device.is_default,
+            })
+            .collect())
+    }
+
+    async fn start_recording(
+        &mut self,
+        config: AudioInputConfig,
+        output_path: PathBuf,
+    ) -> Result<AudioRecording, AudioError> {
+        if self.active.is_some() {
+            return Err(AudioError::AlreadyRecording);
+        }
+        let device = config.device_id.clone().unwrap_or_default();
+        let start_time_ms = self
+            .recorder
+            .start(
+                &output_path.to_string_lossy(),
+                &device,
+                config.sample_rate as i64,
+                config.channels as i64,
+            )
+            .map_err(|e| native_error(e))? as u64;
+        let recording = AudioRecording {
+            id: recording_id_from_output_path(&output_path),
+            output_path,
+            start_time_ms,
+            duration_ms: None,
+        };
+        self.active = Some(recording.clone());
+        Ok(recording)
+    }
+
+    async fn stop_recording(&mut self) -> Result<AudioRecording, AudioError> {
+        let mut recording = self.active.take().ok_or(AudioError::NotRecording)?;
+        let done = self.recorder.stop().map_err(|e| native_error(e))?;
+        recording.start_time_ms = done.start_time_ms as u64;
+        recording.duration_ms = Some(done.duration_ms as u64);
+        Ok(recording)
+    }
+
+    fn is_recording(&self) -> bool {
+        self.active.is_some() && self.recorder.is_recording()
+    }
+}
+
+/// Sample rate of WAV files produced by media imports, matching recorded audio.
+pub const IMPORT_SAMPLE_RATE: u32 = 16_000;
+
+/// Maximum size of a media file accepted for import (2 GB, matching the URL
+/// download limit).
+pub const IMPORT_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Decode a media file (wav, mp3, m4a/aac, flac, ogg, opus, webm, mp4 audio,
+/// aiff, caf, alac, …) into a 16 kHz mono PCM16 WAV at `dest`, returning the
+/// decoded duration in milliseconds. On failure, any partial `dest` file is
+/// removed.
+pub fn decode_media_file_to_wav(
+    source: &std::path::Path,
+    dest: &std::path::Path,
+) -> Result<u64, AudioError> {
+    uvnative::decode_to_wav(&source.to_string_lossy(), &dest.to_string_lossy())
+        .map(|ms| ms as u64)
+        .map_err(|e| native_error(e))
+}
+
+// The tests of the level meter, the resampler, the start and end of a recording and of lost devices are in
+// native/tests/test_record.c, beside the code they are about: level_meter, resampler_ignores_chunk_borders,
+// resampler_refuses_bad_input, records_default_device, failed_starts, slow_start_times_out, free_ends_a_recording,
+// lost_device_keeps_the_audio, lost_device_without_audio_names_the_cause, silence_short_and_overflow.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stub_backend_recording_lifecycle() {
+        let mut backend = StubAudioBackend::default();
+        assert!(!backend.is_recording());
+        let devices = backend.list_devices().await.unwrap();
+        assert_eq!(devices.len(), 1);
+        let rec = backend
+            .start_recording(AudioInputConfig::default(), PathBuf::from("/tmp/test.wav"))
+            .await
+            .unwrap();
+        assert!(backend.is_recording());
+        assert_eq!(rec.output_path, PathBuf::from("/tmp/test.wav"));
+        let finished = backend.stop_recording().await.unwrap();
+        assert!(!backend.is_recording());
+        assert!(finished.duration_ms.is_some());
+    }
+
+    #[tokio::test]
+    async fn double_start_rejected() {
+        let mut backend = StubAudioBackend::default();
+        backend
+            .start_recording(AudioInputConfig::default(), PathBuf::from("/tmp/test.wav"))
+            .await
+            .unwrap();
+        let result = backend
+            .start_recording(AudioInputConfig::default(), PathBuf::from("/tmp/test2.wav"))
+            .await;
+        assert!(matches!(result, Err(AudioError::AlreadyRecording)));
+    }
+
+    #[test]
+    fn recording_id_extracts_output_path_uuid() {
+        let uuid = Uuid::new_v4();
+        let path = PathBuf::from(format!("/tmp/recordings/{}.wav", uuid));
+        assert_eq!(recording_id_from_output_path(&path), uuid.to_string());
+    }
+
+    /// Every kind of error of the native layer keeps its text and does not get its words twice.
+    #[test]
+    fn native_errors_keep_their_kind_and_text() {
+        let all = [
+            (2, "no audio was captured; check that the microphone is selected and not muted"),
+            (4, "audio device error: input device not found: X"),
+            (5, "audio startup error: startup cancelled"),
+            (6, "audio stream error: device not available"),
+            (7, "recording already in progress"),
+            (8, "not recording"),
+            (9, "audio format error: recording too short (less than 100ms)"),
+            (10, "IO error: not a private file: /x"),
+        ];
+        for (code, text) in all {
+            let error = native_error(uvnative::Error { code, message: text.to_string() });
+            assert_eq!(error.to_string(), text);
+        }
+        assert!(matches!(
+            native_error(uvnative::Error { code: 6, message: "audio stream error: x".to_string() }),
+            AudioError::Stream(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn stop_without_a_recording_is_refused() {
+        let mut backend = CpalAudioBackend::new();
+        assert!(!backend.is_recording());
+        assert_eq!(backend.current_input_level(), 0.0);
+        assert!(matches!(backend.stop_recording().await, Err(AudioError::NotRecording)));
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires a live audio input with microphone permission; run with --ignored.
+    async fn cpal_backend_records_nonzero_samples_from_default_input() {
+        let mut backend = CpalAudioBackend::new();
+        let devices = backend.list_devices().await.unwrap();
+        let default = devices
+            .iter()
+            .find(|d| d.is_default)
+            .or_else(|| devices.first())
+            .cloned()
+            .expect("no audio input device available");
+
+        let temp_dir = std::env::temp_dir().join("ultravox-cpal-nonzero-test");
+        std::fs::create_dir_all(&temp_dir).expect("failed to create temp dir");
+        let output_path = temp_dir.join(format!("{}.wav", Uuid::new_v4()));
+
+        let mut config = AudioInputConfig::default();
+        config.device_id = Some(default.id);
+
+        let _ = backend
+            .start_recording(config, output_path.clone())
+            .await
+            .expect("failed to start recording");
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let recording = backend
+            .stop_recording()
+            .await
+            .expect("failed to stop recording");
+
+        let reader = hound::WavReader::open(&recording.output_path)
+            .expect("recorded file is not a valid WAV");
+        let samples: Vec<f32> = reader
+            .into_samples::<f32>()
+            .map(|s| s.expect("invalid sample"))
+            .collect();
+        assert!(!samples.is_empty(), "recorded WAV contains no samples");
+        let max_abs = samples.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert!(
+            max_abs > 1e-4,
+            "recorded WAV is silent; max absolute sample was {max_abs}"
+        );
+        assert!(
+            recording.duration_ms.unwrap_or(0) >= 1000,
+            "recorded duration too short: {:?}",
+            recording.duration_ms
+        );
+    }
+}

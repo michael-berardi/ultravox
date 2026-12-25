@@ -1,0 +1,18 @@
+//! What `app.manage` keeps: one line for each type, with a number from 1 to 8 of its own (desktop/c/desktop.c).
+macro_rules! managed {
+    ($type:ty, $slot:literal, $put:ident, $get:ident) => {
+        extern "C" {
+            #[axiom]
+            fn $put(value: &mut Vec<$type>);
+            #[axiom]
+            fn $get() -> &'static $type;
+        }
+        impl desktop::Managed for $type {
+            pub fn slot() -> i64 { $slot }
+            pub fn put(value: &mut Vec<$type>) { unsafe { $put(value) } }
+            pub fn get() -> &'static $type { unsafe { $get() } }
+        }
+    };
+}
+
+managed!(crate::state::AppState, 1, desktop_put_1, desktop_get_1);

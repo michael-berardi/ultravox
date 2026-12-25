@@ -25,13 +25,10 @@ export default defineConfig(async ({ mode }) => ({
   server: {
     port: 1420,
     strictPort: true,
-    watch: {
-      ignored: ["**/src-tauri/**"],
-    },
   },
-  envPrefix: ["VITE_", "TAURI_"],
+  envPrefix: ["VITE_"],
   build: {
-    target: process.env.TAURI_ENV_PLATFORM == "ios" ? "ios15" : "es2021",
+    target: "es2021",
   },
   resolve: {
     alias: {

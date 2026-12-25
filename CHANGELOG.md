@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.14.0 (2026-12-25)
+
+- UltraVox no longer contains Rust. The app behind the window is written in Clack and runs on Bezel instead of Tauri. The interface, your settings, history, models, shortcuts and macOS permissions stay as they are.
+- Transcribes more files: AAC with 5.1 channels, MP4 files with Dolby Digital sound, and 24-bit WAV files stored in 32-bit containers.
+- Microphone capture sizes its buffer once from the device's maximum frame count, sets AUHAL maximum frames per slice before initialization, and reports oversized dropped chunks without allocating on the audio thread.
+- Refreshing the microphone list no longer leaks thread memory on each call.
+- Launching with `--headless`, `--mirror`, or `--manifest` no longer collides with the running app's single-instance lock.
+- `NO_PROXY=*` now bypasses HTTP and HTTPS proxies for IP-address URLs as well as hostnames.
+- TLS certificate verification state stays alive until all Network.framework callbacks finish on connection teardown.
+- File transcription invoked through `transcribe_file` runs on a background thread instead of blocking the interface.
+- This version builds for the Mac only. Windows and Linux are being moved to Clack and Bezel too, and come back in a later version.
+
 ## 0.13.10 (2026-12-22)
 
 - The Mac app is notarized by Apple again. The 0.13.9 download was not, so macOS refused to open it.

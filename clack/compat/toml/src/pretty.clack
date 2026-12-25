@@ -1,0 +1,143 @@
+//! What `to_string_pretty` of toml 0.8 writes: the fields in the order of the struct, a list one item a line, and a text of
+//! several lines as it reads. People and the dictionary skill edit settings.toml by hand.
+
+/// Where the JSON value that starts at `at` ends.
+fn end_of(json: &[u8], at: usize) -> usize {
+    let mut depth = 0;
+    let mut quoted = false;
+    let mut i = at;
+    while i < json.len() {
+        let c = json[i];
+        if quoted {
+            if c == b'\\' { i += 1; } else if c == b'"' { quoted = false; }
+        } else if c == b'"' {
+            quoted = true;
+        } else if c == b'{' || c == b'[' {
+            depth += 1;
+        } else if c == b'}' || c == b']' {
+            if depth == 0 { return i; }
+            depth -= 1;
+        } else if c == b',' && depth == 0 {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// The parts of a JSON list or object as they are written, without spaces between them.
+fn parts(json: &str) -> Vec<String> {
+    let bytes = json.as_bytes();
+    let mut found = Vec::new();
+    let mut at: usize = 1;
+    while at + 1 < json.len() {
+        let end = end_of(bytes, at);
+        found.push(json[at..end].to_string());
+        at = end + 1;
+    }
+    found
+}
+
+fn text_of(json: &str) -> Result<String, String> {
+    match serde_json::from_str::<String>(json) {
+        Ok(text) => Ok(text),
+        Err(why) => Err(why.to_string()),
+    }
+}
+
+/// Without escapes only where that saves a backslash, as toml_edit chooses.
+fn string(text: &str) -> String {
+    let mut lines = false;
+    let mut backslash = false;
+    let mut control = false;
+    let mut run = 0;
+    let mut longest = 0;
+    for c in text.chars() {
+        if c == '\'' {
+            run += 1;
+            if run > longest { longest = run; }
+        } else {
+            run = 0;
+        }
+        if c == '\n' { lines = true; } else if c == '\\' { backslash = true; } else if (c < ' ' && c != '\t') || c == '\u{7f}' { control = true; }
+    }
+    if backslash && !control && longest < 3 && run == 0 {
+        let quote = if lines || longest > 0 { "'''" } else { "'" };
+        return format!("{}{}{}{}", quote, if lines { "\n" } else { "" }, text, quote);
+    }
+    let mut out = String::new();
+    out.push_str(if lines { "\"\"\"\n" } else { "\"" });
+    for c in text.chars() {
+        match c {
+            '\n' => out.push('\n'),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            _ => {
+                if c < ' ' || c == '\u{7f}' { out.push_str(&format!("\\u{:04X}", c as u32)); } else { out.push(c); }
+            }
+        }
+    }
+    out.push_str(if lines { "\"\"\"" } else { "\"" });
+    out
+}
+
+fn value(json: &str) -> Result<String, String> {
+    if json.starts_with("\"") { return Ok(string(&text_of(json)?)); }
+    if json.starts_with("[") {
+        let mut written: Vec<String> = Vec::new();
+        for item in &parts(json) {
+            if item.starts_with("{") || item.as_str() == "null" { return Err("a list of tables or of nothing is not written here".to_string()); }
+            written.push(value(item)?);
+        }
+        if written.len() < 2 { return Ok(format!("[{}]", written.join(""))); }
+        return Ok(format!("[\n    {},\n]", written.join(",\n    ")));
+    }
+    if json.contains("e") && json != "true" && json != "false" {
+        let number: f64 = json.parse().map_err(|_| format!("not a number: {}", json))?;
+        let plain = format!("{}", number);
+        return Ok(if plain.contains(".") { plain } else { format!("{}.0", plain) });
+    }
+    Ok(json.to_string())
+}
+
+fn name(key: &str) -> String {
+    let bare = !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if bare { key.to_string() } else { string(key) }
+}
+
+fn table(json: &str, path: &str, out: &mut String) -> Result<(), String> {
+    let mut below: Vec<(String, String)> = Vec::new();
+    for part in &parts(json) {
+        let mut end: usize = 1;
+        let bytes = part.as_bytes();
+        while bytes[end] != b'"' { end += if bytes[end] == b'\\' { 2 } else { 1 }; }
+        let key = name(&text_of(&part[..end + 1])?);
+        let rest = &part[end + 2..];
+        if rest == "null" {
+            continue;
+        } else if rest.starts_with("{") {
+            below.push((key, rest.to_string()));
+        } else {
+            out.push_str(&format!("{} = {}\n", key, value(rest)?));
+        }
+    }
+    for (key, inner) in &below {
+        let whole = if path.is_empty() { key.to_string() } else { format!("{}.{}", path, key) };
+        if !out.is_empty() { out.push('\n'); }
+        out.push_str(&format!("[{}]\n", whole));
+        table(inner, &whole, out)?;
+    }
+    Ok(())
+}
+
+/// `json` is an object as serde_json writes it: compact, in the order of the struct.
+pub fn write(json: &str) -> Result<String, String> {
+    if !json.starts_with("{") { return Err("only a struct or a map is a TOML document".to_string()); }
+    let mut out = String::new();
+    table(json, "", &mut out)?;
+    Ok(out)
+}

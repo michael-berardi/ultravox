@@ -1,0 +1,10 @@
+[package]
+name = "codec"
+version = "1.0.0"
+description = "URL-safe base64 and random (version 4) UUIDs."
+license = "Apache-2.0"
+
+[build]
+c_sources = ["c/encoding.c"]
+
+[dependencies]

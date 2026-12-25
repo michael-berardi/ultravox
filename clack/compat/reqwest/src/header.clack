@@ -1,0 +1,268 @@
+//! Header names, values and maps with the names and rules of the http crate.
+fn is_token(b: u8) -> bool {
+    let c = b as char;
+    b < 128 && (c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c))
+}
+
+pub(crate) fn is_name(text: &str) -> bool { !text.is_empty() && text.len() < 65536 && text.bytes().iter().all(|b| is_token(*b)) }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidHeaderName {}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidHeaderValue {}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToStrError {}
+
+impl std::fmt::Display for InvalidHeaderName {
+    pub fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "invalid HTTP header name") }
+}
+impl std::fmt::Display for InvalidHeaderValue {
+    pub fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "failed to parse header value") }
+}
+impl std::fmt::Display for ToStrError {
+    pub fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "failed to convert header to a str") }
+}
+
+/// Always in small letters.
+#[derive(Debug, PartialEq, Eq)]
+pub struct HeaderName {
+    text: String,
+}
+
+impl Clone for HeaderName {
+    pub fn clone(&self) -> HeaderName { HeaderName { text: self.text.clone() } }
+}
+
+impl HeaderName {
+    pub const fn from_static(name: &'static str) -> HeaderName { HeaderName { text: name.to_string() } }
+
+    pub fn from_bytes(name: &[u8]) -> Result<HeaderName, InvalidHeaderName> {
+        if name.is_empty() || name.len() >= 65536 || !name.iter().all(|b| is_token(*b)) {
+            return Err(InvalidHeaderName {});
+        }
+        Ok(HeaderName { text: String::from_utf8_lossy(name).to_string().to_ascii_lowercase() })
+    }
+
+    pub fn as_str(&self) -> &str { &self.text }
+}
+
+impl std::fmt::Display for HeaderName {
+    pub fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.text) }
+}
+
+pub const ACCEPT: HeaderName = HeaderName::from_static("accept");
+pub const ACCEPT_ENCODING: HeaderName = HeaderName::from_static("accept-encoding");
+pub const ACCEPT_LANGUAGE: HeaderName = HeaderName::from_static("accept-language");
+pub const AUTHORIZATION: HeaderName = HeaderName::from_static("authorization");
+pub const CACHE_CONTROL: HeaderName = HeaderName::from_static("cache-control");
+pub const CONTENT_DISPOSITION: HeaderName = HeaderName::from_static("content-disposition");
+pub const CONTENT_ENCODING: HeaderName = HeaderName::from_static("content-encoding");
+pub const CONTENT_LENGTH: HeaderName = HeaderName::from_static("content-length");
+pub const CONTENT_TYPE: HeaderName = HeaderName::from_static("content-type");
+pub const COOKIE: HeaderName = HeaderName::from_static("cookie");
+pub const DATE: HeaderName = HeaderName::from_static("date");
+pub const ETAG: HeaderName = HeaderName::from_static("etag");
+pub const HOST: HeaderName = HeaderName::from_static("host");
+pub const IF_NONE_MATCH: HeaderName = HeaderName::from_static("if-none-match");
+pub const LOCATION: HeaderName = HeaderName::from_static("location");
+pub const ORIGIN: HeaderName = HeaderName::from_static("origin");
+pub const RANGE: HeaderName = HeaderName::from_static("range");
+pub const REFERER: HeaderName = HeaderName::from_static("referer");
+pub const RETRY_AFTER: HeaderName = HeaderName::from_static("retry-after");
+pub const SET_COOKIE: HeaderName = HeaderName::from_static("set-cookie");
+pub const TRANSFER_ENCODING: HeaderName = HeaderName::from_static("transfer-encoding");
+pub const USER_AGENT: HeaderName = HeaderName::from_static("user-agent");
+pub const WWW_AUTHENTICATE: HeaderName = HeaderName::from_static("www-authenticate");
+
+/// Bytes without control characters. `to_str` gives them if they are ASCII.
+pub struct HeaderValue {
+    bytes: Vec<u8>,
+    text: String,
+    ascii: bool,
+    sensitive: bool,
+}
+
+fn made(bytes: &[u8]) -> HeaderValue {
+    let ascii = bytes.iter().all(|b| *b < 127);
+    let text = if ascii { String::from_utf8_lossy(bytes).to_string() } else { String::new() };
+    HeaderValue { bytes: bytes.to_vec(), text: text, ascii: ascii, sensitive: false }
+}
+
+impl Clone for HeaderValue {
+    pub fn clone(&self) -> HeaderValue { HeaderValue { bytes: self.bytes.clone(), text: self.text.clone(), ascii: self.ascii, sensitive: self.sensitive } }
+}
+
+impl PartialEq for HeaderValue {
+    pub fn eq(&self, other: &HeaderValue) -> bool { self.bytes == other.bytes }
+}
+
+impl std::fmt::Debug for HeaderValue {
+    pub fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.sensitive { write!(f, "Sensitive") } else { write!(f, "{:?}", String::from_utf8_lossy(&self.bytes).to_string()) }
+    }
+}
+
+impl HeaderValue {
+    pub fn from_static(value: &'static str) -> HeaderValue {
+        match HeaderValue::from_str(value) {
+            Ok(v) => v,
+            Err(_) => panic!("invalid header value"),
+        }
+    }
+
+    /// Only ASCII without control characters, as in http 1.x.
+    pub fn from_str(value: &str) -> Result<HeaderValue, InvalidHeaderValue> {
+        if value.as_bytes().iter().all(|b| (*b >= 32 && *b < 127) || *b == 9) { Ok(made(value.as_bytes())) } else { Err(InvalidHeaderValue {}) }
+    }
+
+    pub fn from_bytes(value: &[u8]) -> Result<HeaderValue, InvalidHeaderValue> {
+        if value.iter().all(|b| (*b >= 32 && *b != 127) || *b == 9) { Ok(made(value)) } else { Err(InvalidHeaderValue {}) }
+    }
+
+    pub fn to_str(&self) -> Result<&str, ToStrError> { if self.ascii { Ok(&self.text) } else { Err(ToStrError {}) } }
+    pub fn as_bytes(&self) -> &[u8] { &self.bytes }
+    pub fn len(&self) -> usize { self.bytes.len() }
+    pub fn is_empty(&self) -> bool { self.bytes.is_empty() }
+    /// Kept out of `{:?}` and off a redirect to another origin.
+    pub fn set_sensitive(&mut self, yes: bool) { self.sensitive = yes; }
+    pub fn is_sensitive(&self) -> bool { self.sensitive }
+}
+
+/// What can stand for a header name.
+pub trait IntoHeaderName {
+    pub fn into_name(self) -> Result<HeaderName, InvalidHeaderName>;
+}
+impl IntoHeaderName for HeaderName { pub fn into_name(self) -> Result<HeaderName, InvalidHeaderName> { Ok(self) } }
+impl IntoHeaderName for &HeaderName { pub fn into_name(self) -> Result<HeaderName, InvalidHeaderName> { Ok(self.clone()) } }
+impl IntoHeaderName for &str { pub fn into_name(self) -> Result<HeaderName, InvalidHeaderName> { HeaderName::from_bytes(self.as_bytes()) } }
+impl IntoHeaderName for String { pub fn into_name(self) -> Result<HeaderName, InvalidHeaderName> { HeaderName::from_bytes(self.as_bytes()) } }
+
+/// What can stand for a header value. A text may have bytes that are not ASCII, as in the crate.
+pub trait IntoHeaderValue {
+    pub fn into_value(self) -> Result<HeaderValue, InvalidHeaderValue>;
+}
+impl IntoHeaderValue for HeaderValue { pub fn into_value(self) -> Result<HeaderValue, InvalidHeaderValue> { Ok(self) } }
+impl IntoHeaderValue for &HeaderValue { pub fn into_value(self) -> Result<HeaderValue, InvalidHeaderValue> { Ok(self.clone()) } }
+impl IntoHeaderValue for &str { pub fn into_value(self) -> Result<HeaderValue, InvalidHeaderValue> { HeaderValue::from_str(self) } }
+impl IntoHeaderValue for String { pub fn into_value(self) -> Result<HeaderValue, InvalidHeaderValue> { HeaderValue::from_bytes(self.as_bytes()) } }
+impl IntoHeaderValue for Vec<u8> { pub fn into_value(self) -> Result<HeaderValue, InvalidHeaderValue> { HeaderValue::from_bytes(&self) } }
+impl IntoHeaderValue for u16 { pub fn into_value(self) -> Result<HeaderValue, InvalidHeaderValue> { HeaderValue::from_str(&self.to_string()) } }
+impl IntoHeaderValue for u32 { pub fn into_value(self) -> Result<HeaderValue, InvalidHeaderValue> { HeaderValue::from_str(&self.to_string()) } }
+impl IntoHeaderValue for u64 { pub fn into_value(self) -> Result<HeaderValue, InvalidHeaderValue> { HeaderValue::from_str(&self.to_string()) } }
+impl IntoHeaderValue for usize { pub fn into_value(self) -> Result<HeaderValue, InvalidHeaderValue> { HeaderValue::from_str(&self.to_string()) } }
+impl IntoHeaderValue for i16 { pub fn into_value(self) -> Result<HeaderValue, InvalidHeaderValue> { HeaderValue::from_str(&self.to_string()) } }
+impl IntoHeaderValue for i32 { pub fn into_value(self) -> Result<HeaderValue, InvalidHeaderValue> { HeaderValue::from_str(&self.to_string()) } }
+impl IntoHeaderValue for i64 { pub fn into_value(self) -> Result<HeaderValue, InvalidHeaderValue> { HeaderValue::from_str(&self.to_string()) } }
+impl IntoHeaderValue for isize { pub fn into_value(self) -> Result<HeaderValue, InvalidHeaderValue> { HeaderValue::from_str(&self.to_string()) } }
+impl IntoHeaderValue for &[u8] { pub fn into_value(self) -> Result<HeaderValue, InvalidHeaderValue> { HeaderValue::from_bytes(self) } }
+
+/// Headers in the order they were added. A name can be there more than once.
+pub struct HeaderMap {
+    names: Vec<HeaderName>,
+    values: Vec<HeaderValue>,
+}
+
+impl Clone for HeaderMap {
+    pub fn clone(&self) -> HeaderMap { HeaderMap { names: self.names.clone(), values: self.values.clone() } }
+}
+
+impl Default for HeaderMap {
+    pub fn default() -> HeaderMap { HeaderMap::new() }
+}
+
+impl std::fmt::Debug for HeaderMap {
+    pub fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let shown: Vec<String> = self.iter().iter().map(|(n, v)| format!("{:?}: {:?}", n.as_str(), v)).collect();
+        write!(f, "{{{}}}", shown.join(", "))
+    }
+}
+
+impl HeaderMap {
+    pub fn new() -> HeaderMap { HeaderMap { names: Vec::new(), values: Vec::new() } }
+    pub fn len(&self) -> usize { self.names.len() }
+    pub fn is_empty(&self) -> bool { self.names.is_empty() }
+
+    fn find(&self, name: &str) -> Option<usize> {
+        for i in 0..self.names.len() {
+            if self.names[i].text == name {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// The first one with this name.
+    pub fn get<K: IntoHeaderName>(&self, name: K) -> Option<&HeaderValue> {
+        match name.into_name() {
+            Ok(n) => match self.find(&n.text) {
+                Some(i) => self.values.get(i),
+                None => None,
+            },
+            Err(_) => None,
+        }
+    }
+
+    pub fn get_all<K: IntoHeaderName>(&self, name: K) -> Vec<HeaderValue> {
+        let mut out: Vec<HeaderValue> = Vec::new();
+        if let Ok(n) = name.into_name() {
+            for i in 0..self.names.len() {
+                if self.names[i].text == n.text {
+                    out.push(self.values[i].clone());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn contains_key<K: IntoHeaderName>(&self, name: K) -> bool { self.get(name).is_some() }
+
+    pub fn remove<K: IntoHeaderName>(&mut self, name: K) -> Option<HeaderValue> {
+        let n = match name.into_name() {
+            Ok(n) => n,
+            Err(_) => return None,
+        };
+        let mut first: Option<HeaderValue> = None;
+        while let Some(i) = self.find(&n.text) {
+            self.names.remove(i);
+            let value = self.values.remove(i);
+            if first.is_none() {
+                first = Some(value);
+            }
+        }
+        first
+    }
+
+    /// Takes the place of all with this name.
+    pub fn insert<K: IntoHeaderName>(&mut self, name: K, value: HeaderValue) -> Option<HeaderValue> {
+        match name.into_name() {
+            Ok(n) => {
+                let old = self.remove(n.clone());
+                self.names.push(n);
+                self.values.push(value);
+                old
+            }
+            Err(_) => panic!("invalid header name"),
+        }
+    }
+
+    /// Beside those that are there.
+    pub fn append<K: IntoHeaderName>(&mut self, name: K, value: HeaderValue) -> bool {
+        match name.into_name() {
+            Ok(n) => {
+                let there = self.find(&n.text).is_some();
+                self.names.push(n);
+                self.values.push(value);
+                there
+            }
+            Err(_) => panic!("invalid header name"),
+        }
+    }
+
+    pub fn iter(&self) -> Vec<(HeaderName, HeaderValue)> {
+        let mut out: Vec<(HeaderName, HeaderValue)> = Vec::new();
+        for i in 0..self.names.len() {
+            out.push((self.names[i].clone(), self.values[i].clone()));
+        }
+        out
+    }
+}

@@ -1,0 +1,7 @@
+[package]
+name = "toml"
+version = "0.8.0"
+description = "The part of the Rust toml crate that UltraVox uses, on Clack's own reader and writer."
+
+[dependencies]
+toml_text = { path = "../../library/toml_text" }

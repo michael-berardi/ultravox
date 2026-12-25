@@ -1,0 +1,161 @@
+// Uses keyring from outside the package. Only temporary keychains that the tests make are read or written.
+// /usr/bin/security is the independent side: it reads and writes the same generic password items.
+use keyring::{credential::CredentialApi, Entry, Error};
+
+extern "C" {
+    #[axiom]
+    fn clk_test_no_dialogs();
+}
+
+fn main() {}
+
+const SERVICE: &str = "clack.keyring.test";
+
+struct Done {
+    status: i32,
+    stdout: String,
+}
+
+fn security(args: Vec<String>) -> Done {
+    let done = std::process::Command::new("/usr/bin/security").args(&args).output().unwrap();
+    Done { status: done.status.code().unwrap(), stdout: String::from_utf8_lossy(&done.stdout).into_owned() }
+}
+
+fn new_keychain(tag: &str) -> String {
+    let name = format!("clack-keyring-{}-{}.keychain-db", tag, std::process::id());
+    let path = std::env::temp_dir().join(name).to_string_lossy().into_owned();
+    let made = security(vec!["create-keychain".to_string(), "-p".to_string(), "test".to_string(), path.clone()]);
+    assert_eq!(made.status, 0);
+    path
+}
+
+fn drop_keychain(path: &str) {
+    let _ = security(vec!["delete-keychain".to_string(), path.to_string()]);
+    assert!(!std::path::Path::new(path).exists());
+}
+
+// Added by `security` with -A, so that reading it never asks.
+fn add_open_item(path: &str, account: &str, password: &str) {
+    let done = security(vec!["add-generic-password".to_string(), "-A".to_string(), "-s".to_string(), SERVICE.to_string(), "-a".to_string(), account.to_string(), "-w".to_string(), password.to_string(), path.to_string()]);
+    assert_eq!(done.status, 0);
+}
+
+fn read_with_security(path: &str, account: &str) -> String {
+    let done = security(vec!["find-generic-password".to_string(), "-s".to_string(), SERVICE.to_string(), "-a".to_string(), account.to_string(), "-w".to_string(), path.to_string()]);
+    assert_eq!(done.status, 0);
+    done.stdout.trim().to_string()
+}
+
+fn what(r: Result<String, Error>) -> String {
+    match r {
+        Ok(v) => format!("ok {}", v),
+        Err(Error::NoEntry) => "none".to_string(),
+        Err(error) => format!("error: {error}"),
+    }
+}
+
+fn done(r: Result<(), Error>) -> Result<(), String> { r.map_err(|e| e.to_string()) }
+
+fn both_ways(path: &str) -> Result<(), String> {
+    let mine = Entry::new_in_file(path, SERVICE, "made-here").map_err(|e| format!("{e}"))?;
+    assert_eq!(what(mine.get_password()), "none");
+    assert!(matches!(mine.delete_credential(), Err(Error::NoEntry)));
+
+    // theirs to ours, and ours back to theirs
+    add_open_item(path, "made-there", "from security 123");
+    let theirs = Entry::new_in_file(path, SERVICE, "made-there").map_err(|e| format!("{e}"))?;
+    assert_eq!(what(theirs.get_password()), "ok from security 123");
+    done(theirs.set_password("changed here 456"))?;
+    assert_eq!(read_with_security(path, "made-there"), "changed here 456");
+    add_open_item(path, "utf8", "säcond ✓");
+    let utf8 = Entry::new_in_file(path, SERVICE, "utf8").map_err(|e| format!("{e}"))?;
+    assert_eq!(what(utf8.get_password()), "ok säcond ✓");
+
+    // our own item: written, changed, read and removed; `security` sees it under the same names
+    done(mine.set_password("first"))?;
+    done(mine.set_password("second ✓"))?;
+    assert_eq!(what(mine.get_password()), "ok second ✓");
+    let listed = security(vec!["find-generic-password".to_string(), "-s".to_string(), SERVICE.to_string(), "-a".to_string(), "made-here".to_string(), path.to_string()]);
+    assert_eq!(listed.status, 0);
+    assert!(listed.stdout.contains("\"acct\"<blob>=\"made-here\""));
+    assert!(listed.stdout.contains("\"svce\"<blob>=\"clack.keyring.test\""));
+    done(mine.set_password(""))?;
+    assert_eq!(what(mine.get_password()), "ok ");
+
+    let binary: Vec<u8> = vec![0, 255, 0, 128, 10];
+    done(mine.set_secret(&binary))?;
+    assert_eq!(mine.get_secret().map_err(|e| format!("{e}"))?, binary);
+    assert_eq!(what(mine.get_password()), "error: Data is not UTF-8 encoded");
+    match mine.get_password() {
+        Err(Error::BadEncoding(bytes)) => assert_eq!(bytes, binary),
+        _ => return Err("no BadEncoding".to_string()),
+    }
+    done(mine.delete_credential())?;
+    assert_eq!(what(mine.get_password()), "none");
+    Ok(())
+}
+
+#[test]
+fn items_in_a_temporary_keychain() {
+    unsafe { clk_test_no_dialogs() };
+    let path = new_keychain("items");
+    let result = both_ways(path.as_str());
+    drop_keychain(path.as_str());
+    if let Err(why) = result {
+        panic!("{}", why);
+    }
+}
+
+#[test]
+fn errors_have_the_crates_words() {
+    assert_eq!(match Entry::new("", "u") { Err(e) => format!("{e}"), Ok(_) => String::new() }, "Attribute service is invalid: cannot be empty");
+    assert_eq!(match Entry::new("s", "") { Err(e) => e.to_string(), Ok(_) => String::new() }, "Attribute user is invalid: cannot be empty");
+    let gone = Entry::new_in_file("/no/such/dir/none.keychain-db", SERVICE, "a").map_err(|e| format!("{e}")).unwrap();
+    let said = what(gone.get_password());
+    assert!(said.starts_with("error: Couldn't access platform secure storage: "), "{}", said);
+    let no_entry = Error::NoEntry;
+    assert_eq!(format!("Could not read: {no_entry}"), "Could not read: No matching entry found in secure storage");
+    // Making an entry for the login keychain reads and writes nothing.
+    assert!(Entry::new("com.example.clack.never-used", "a").is_ok());
+}
+
+// The next functions have the lines of distribution.rs, unchanged.
+fn keychain_entry(account: &str) -> Result<Entry, String> {
+    let service = "com.example.clack.never-used".to_string();
+    Entry::new(&service, account).map_err(|error| format!("macOS Keychain unavailable: {error}"))
+}
+
+fn remove(entry: Entry) -> Result<(), String> {
+    match entry.delete_credential() {
+        Ok(()) | Err(Error::NoEntry) => Ok(()),
+        Err(error) => Err(format!(
+            "Could not remove private update access from Keychain: {error}"
+        )),
+    }
+}
+
+#[test]
+fn ultraterms_lines() {
+    assert!(keychain_entry("a").is_ok());
+    let entry = Entry::new_with_credential(Box::new(Memory { value: "mine".to_string() }));
+    assert_eq!(what(entry.get_password()), "ok mine");
+    assert!(remove(Entry::new_with_credential(Box::new(Memory { value: String::new() }))).is_ok());
+}
+
+struct Memory {
+    value: String,
+}
+
+impl CredentialApi for Memory {
+    fn set_secret(&self, _secret: &[u8]) -> Result<(), Error> { Err(Error::PlatformFailure(Box::new(std::io::Error::other("read only")))) }
+    fn get_secret(&self) -> Result<Vec<u8>, Error> { Ok(self.value.as_bytes().to_vec()) }
+    fn delete_credential(&self) -> Result<(), Error> { Ok(()) }
+}
+
+#[test]
+fn a_credential_of_the_program() {
+    let entry = Entry::new_with_credential(Box::new(Memory { value: "mine".to_string() }));
+    assert_eq!(what(entry.get_password()), "ok mine");
+    assert!(entry.delete_credential().is_ok());
+    assert_eq!(match entry.set_password("x") { Err(e) => e.to_string(), Ok(_) => String::new() }, "Platform secure storage failure: read only");
+}

@@ -1,0 +1,4 @@
+[package]
+name = "tempfile"
+version = "3.27.0"
+description = "The part of the tempfile crate that UltraTerm uses. macOS and Linux."

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open } from "../lib/platform";
 import {
   setSettings,
   getSettings,
@@ -23,7 +23,7 @@ import {
   type DictionarySkillInfo as DictionarySkillInfoPayload,
 } from "../ipc";
 import { selectedModelId as resolveModelId } from "../lib/modelSelection";
-import type { UnlistenFn } from "@tauri-apps/api/event";
+import type { UnlistenFn } from "../lib/platform";
 import { THEMES, isFreeTheme } from "../themes";
 import { BrandMark, startHeaderDrag } from "../components/BrandMark";
 import { LockIcon, ProLockPrompt } from "../components/ProLock";

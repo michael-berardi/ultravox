@@ -1,0 +1,188 @@
+// Every expected value was printed by base64 0.22.1 for the same input.
+use base64_compat as base64;
+use base64::{engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD}, Engine as _};
+
+fn shown(r: Result<Vec<u8>, base64::DecodeError>) -> String {
+    match r { Ok(v) => format!("ok {:?}", v), Err(e) => format!("err {:?} | {}", e, e) }
+}
+
+#[test]
+fn encodes_like_the_crate() {
+    let d0: Vec<u8> = Vec::new();
+    assert_eq!(STANDARD.encode(&d0), "".to_string());
+    assert_eq!(URL_SAFE.encode(&d0), "".to_string());
+    assert_eq!(URL_SAFE_NO_PAD.encode(&d0), "".to_string());
+    let d1: Vec<u8> = vec![102];
+    assert_eq!(STANDARD.encode(&d1), "Zg==".to_string());
+    assert_eq!(URL_SAFE.encode(&d1), "Zg==".to_string());
+    assert_eq!(URL_SAFE_NO_PAD.encode(&d1), "Zg".to_string());
+    let d2: Vec<u8> = vec![102, 111];
+    assert_eq!(STANDARD.encode(&d2), "Zm8=".to_string());
+    assert_eq!(URL_SAFE.encode(&d2), "Zm8=".to_string());
+    assert_eq!(URL_SAFE_NO_PAD.encode(&d2), "Zm8".to_string());
+    let d3: Vec<u8> = vec![102, 111, 111];
+    assert_eq!(STANDARD.encode(&d3), "Zm9v".to_string());
+    assert_eq!(URL_SAFE.encode(&d3), "Zm9v".to_string());
+    assert_eq!(URL_SAFE_NO_PAD.encode(&d3), "Zm9v".to_string());
+    let d4: Vec<u8> = vec![102, 111, 111, 98];
+    assert_eq!(STANDARD.encode(&d4), "Zm9vYg==".to_string());
+    assert_eq!(URL_SAFE.encode(&d4), "Zm9vYg==".to_string());
+    assert_eq!(URL_SAFE_NO_PAD.encode(&d4), "Zm9vYg".to_string());
+    let d5: Vec<u8> = vec![102, 111, 111, 98, 97];
+    assert_eq!(STANDARD.encode(&d5), "Zm9vYmE=".to_string());
+    assert_eq!(URL_SAFE.encode(&d5), "Zm9vYmE=".to_string());
+    assert_eq!(URL_SAFE_NO_PAD.encode(&d5), "Zm9vYmE".to_string());
+    let d6: Vec<u8> = vec![102, 111, 111, 98, 97, 114];
+    assert_eq!(STANDARD.encode(&d6), "Zm9vYmFy".to_string());
+    assert_eq!(URL_SAFE.encode(&d6), "Zm9vYmFy".to_string());
+    assert_eq!(URL_SAFE_NO_PAD.encode(&d6), "Zm9vYmFy".to_string());
+    let d7: Vec<u8> = vec![251, 255, 254, 0];
+    assert_eq!(STANDARD.encode(&d7), "+//+AA==".to_string());
+    assert_eq!(URL_SAFE.encode(&d7), "-__-AA==".to_string());
+    assert_eq!(URL_SAFE_NO_PAD.encode(&d7), "-__-AA".to_string());
+}
+
+#[test]
+fn decodes_like_the_crate_std() {
+    assert_eq!(shown(STANDARD.decode("")), "ok []".to_string());
+    assert_eq!(shown(STANDARD.decode("Zg==")), "ok [102]".to_string());
+    assert_eq!(shown(STANDARD.decode("Zg=")), "err InvalidPadding | Invalid padding".to_string());
+    assert_eq!(shown(STANDARD.decode("Zg")), "err InvalidPadding | Invalid padding".to_string());
+    assert_eq!(shown(STANDARD.decode("Zh==")), "err InvalidLastSymbol(1, 104) | Invalid last symbol 104, offset 1.".to_string());
+    assert_eq!(shown(STANDARD.decode("Zh")), "err InvalidPadding | Invalid padding".to_string());
+    assert_eq!(shown(STANDARD.decode("Z")), "err InvalidLength(1) | Invalid input length: 1".to_string());
+    assert_eq!(shown(STANDARD.decode("Zm9v")), "ok [102, 111, 111]".to_string());
+    assert_eq!(shown(STANDARD.decode("Zm9vY")), "err InvalidLength(5) | Invalid input length: 5".to_string());
+    assert_eq!(shown(STANDARD.decode("Zm9vYg==")), "ok [102, 111, 111, 98]".to_string());
+    assert_eq!(shown(STANDARD.decode("Zg==Zg==")), "err InvalidByte(2, 61) | Invalid symbol 61, offset 2.".to_string());
+    assert_eq!(shown(STANDARD.decode("Z===")), "err InvalidByte(1, 61) | Invalid symbol 61, offset 1.".to_string());
+    assert_eq!(shown(STANDARD.decode("====")), "err InvalidByte(0, 61) | Invalid symbol 61, offset 0.".to_string());
+    assert_eq!(shown(STANDARD.decode("Zm 9v")), "err InvalidByte(2, 32) | Invalid symbol 32, offset 2.".to_string());
+    assert_eq!(shown(STANDARD.decode("Zm9v\n")), "err InvalidByte(4, 10) | Invalid symbol 10, offset 4.".to_string());
+    assert_eq!(shown(STANDARD.decode("-_8")), "err InvalidByte(0, 45) | Invalid symbol 45, offset 0.".to_string());
+    assert_eq!(shown(STANDARD.decode("+/8=")), "ok [251, 255]".to_string());
+    assert_eq!(shown(STANDARD.decode("+/8")), "err InvalidPadding | Invalid padding".to_string());
+    assert_eq!(shown(STANDARD.decode("-_8=")), "err InvalidByte(0, 45) | Invalid symbol 45, offset 0.".to_string());
+    assert_eq!(shown(STANDARD.decode("Zm9=")), "err InvalidLastSymbol(2, 57) | Invalid last symbol 57, offset 2.".to_string());
+    assert_eq!(shown(STANDARD.decode("Zm8=")), "ok [102, 111]".to_string());
+    assert_eq!(shown(STANDARD.decode("Zm8")), "err InvalidPadding | Invalid padding".to_string());
+    assert_eq!(shown(STANDARD.decode("=")), "err InvalidByte(0, 61) | Invalid symbol 61, offset 0.".to_string());
+    assert_eq!(shown(STANDARD.decode("Zg===")), "err InvalidByte(2, 61) | Invalid symbol 61, offset 2.".to_string());
+    assert_eq!(shown(STANDARD.decode("Zm9v=")), "err InvalidByte(4, 61) | Invalid symbol 61, offset 4.".to_string());
+    assert_eq!(shown(STANDARD.decode("Zm9v====")), "err InvalidByte(4, 61) | Invalid symbol 61, offset 4.".to_string());
+    assert_eq!(shown(STANDARD.decode("abcde===")), "err InvalidByte(5, 61) | Invalid symbol 61, offset 5.".to_string());
+    assert_eq!(shown(STANDARD.decode("éé")), "err InvalidByte(0, 195) | Invalid symbol 195, offset 0.".to_string());
+    assert_eq!(shown(STANDARD.decode("ab=c")), "err InvalidByte(2, 61) | Invalid symbol 61, offset 2.".to_string());
+    assert_eq!(shown(STANDARD.decode("Zm9vYmFyZm9vYmFy*A==")), "err InvalidByte(16, 42) | Invalid symbol 42, offset 16.".to_string());
+}
+
+#[test]
+fn decodes_like_the_crate_url() {
+    assert_eq!(shown(URL_SAFE.decode("")), "ok []".to_string());
+    assert_eq!(shown(URL_SAFE.decode("Zg==")), "ok [102]".to_string());
+    assert_eq!(shown(URL_SAFE.decode("Zg=")), "err InvalidPadding | Invalid padding".to_string());
+    assert_eq!(shown(URL_SAFE.decode("Zg")), "err InvalidPadding | Invalid padding".to_string());
+    assert_eq!(shown(URL_SAFE.decode("Zh==")), "err InvalidLastSymbol(1, 104) | Invalid last symbol 104, offset 1.".to_string());
+    assert_eq!(shown(URL_SAFE.decode("Zh")), "err InvalidPadding | Invalid padding".to_string());
+    assert_eq!(shown(URL_SAFE.decode("Z")), "err InvalidLength(1) | Invalid input length: 1".to_string());
+    assert_eq!(shown(URL_SAFE.decode("Zm9v")), "ok [102, 111, 111]".to_string());
+    assert_eq!(shown(URL_SAFE.decode("Zm9vY")), "err InvalidLength(5) | Invalid input length: 5".to_string());
+    assert_eq!(shown(URL_SAFE.decode("Zm9vYg==")), "ok [102, 111, 111, 98]".to_string());
+    assert_eq!(shown(URL_SAFE.decode("Zg==Zg==")), "err InvalidByte(2, 61) | Invalid symbol 61, offset 2.".to_string());
+    assert_eq!(shown(URL_SAFE.decode("Z===")), "err InvalidByte(1, 61) | Invalid symbol 61, offset 1.".to_string());
+    assert_eq!(shown(URL_SAFE.decode("====")), "err InvalidByte(0, 61) | Invalid symbol 61, offset 0.".to_string());
+    assert_eq!(shown(URL_SAFE.decode("Zm 9v")), "err InvalidByte(2, 32) | Invalid symbol 32, offset 2.".to_string());
+    assert_eq!(shown(URL_SAFE.decode("Zm9v\n")), "err InvalidByte(4, 10) | Invalid symbol 10, offset 4.".to_string());
+    assert_eq!(shown(URL_SAFE.decode("-_8")), "err InvalidPadding | Invalid padding".to_string());
+    assert_eq!(shown(URL_SAFE.decode("+/8=")), "err InvalidByte(0, 43) | Invalid symbol 43, offset 0.".to_string());
+    assert_eq!(shown(URL_SAFE.decode("+/8")), "err InvalidByte(0, 43) | Invalid symbol 43, offset 0.".to_string());
+    assert_eq!(shown(URL_SAFE.decode("-_8=")), "ok [251, 255]".to_string());
+    assert_eq!(shown(URL_SAFE.decode("Zm9=")), "err InvalidLastSymbol(2, 57) | Invalid last symbol 57, offset 2.".to_string());
+    assert_eq!(shown(URL_SAFE.decode("Zm8=")), "ok [102, 111]".to_string());
+    assert_eq!(shown(URL_SAFE.decode("Zm8")), "err InvalidPadding | Invalid padding".to_string());
+    assert_eq!(shown(URL_SAFE.decode("=")), "err InvalidByte(0, 61) | Invalid symbol 61, offset 0.".to_string());
+    assert_eq!(shown(URL_SAFE.decode("Zg===")), "err InvalidByte(2, 61) | Invalid symbol 61, offset 2.".to_string());
+    assert_eq!(shown(URL_SAFE.decode("Zm9v=")), "err InvalidByte(4, 61) | Invalid symbol 61, offset 4.".to_string());
+    assert_eq!(shown(URL_SAFE.decode("Zm9v====")), "err InvalidByte(4, 61) | Invalid symbol 61, offset 4.".to_string());
+    assert_eq!(shown(URL_SAFE.decode("abcde===")), "err InvalidByte(5, 61) | Invalid symbol 61, offset 5.".to_string());
+    assert_eq!(shown(URL_SAFE.decode("éé")), "err InvalidByte(0, 195) | Invalid symbol 195, offset 0.".to_string());
+    assert_eq!(shown(URL_SAFE.decode("ab=c")), "err InvalidByte(2, 61) | Invalid symbol 61, offset 2.".to_string());
+    assert_eq!(shown(URL_SAFE.decode("Zm9vYmFyZm9vYmFy*A==")), "err InvalidByte(16, 42) | Invalid symbol 42, offset 16.".to_string());
+}
+
+#[test]
+fn decodes_like_the_crate_nopad() {
+    assert_eq!(shown(URL_SAFE_NO_PAD.decode("")), "ok []".to_string());
+    assert_eq!(shown(URL_SAFE_NO_PAD.decode("Zg==")), "err InvalidPadding | Invalid padding".to_string());
+    assert_eq!(shown(URL_SAFE_NO_PAD.decode("Zg=")), "err InvalidPadding | Invalid padding".to_string());
+    assert_eq!(shown(URL_SAFE_NO_PAD.decode("Zg")), "ok [102]".to_string());
+    assert_eq!(shown(URL_SAFE_NO_PAD.decode("Zh==")), "err InvalidPadding | Invalid padding".to_string());
+    assert_eq!(shown(URL_SAFE_NO_PAD.decode("Zh")), "err InvalidLastSymbol(1, 104) | Invalid last symbol 104, offset 1.".to_string());
+    assert_eq!(shown(URL_SAFE_NO_PAD.decode("Z")), "err InvalidLength(1) | Invalid input length: 1".to_string());
+    assert_eq!(shown(URL_SAFE_NO_PAD.decode("Zm9v")), "ok [102, 111, 111]".to_string());
+    assert_eq!(shown(URL_SAFE_NO_PAD.decode("Zm9vY")), "err InvalidLength(5) | Invalid input length: 5".to_string());
+    assert_eq!(shown(URL_SAFE_NO_PAD.decode("Zm9vYg==")), "err InvalidPadding | Invalid padding".to_string());
+    assert_eq!(shown(URL_SAFE_NO_PAD.decode("Zg==Zg==")), "err InvalidByte(2, 61) | Invalid symbol 61, offset 2.".to_string());
+    assert_eq!(shown(URL_SAFE_NO_PAD.decode("Z===")), "err InvalidByte(1, 61) | Invalid symbol 61, offset 1.".to_string());
+    assert_eq!(shown(URL_SAFE_NO_PAD.decode("====")), "err InvalidByte(0, 61) | Invalid symbol 61, offset 0.".to_string());
+    assert_eq!(shown(URL_SAFE_NO_PAD.decode("Zm 9v")), "err InvalidByte(2, 32) | Invalid symbol 32, offset 2.".to_string());
+    assert_eq!(shown(URL_SAFE_NO_PAD.decode("Zm9v\n")), "err InvalidByte(4, 10) | Invalid symbol 10, offset 4.".to_string());
+    assert_eq!(shown(URL_SAFE_NO_PAD.decode("-_8")), "ok [251, 255]".to_string());
+    assert_eq!(shown(URL_SAFE_NO_PAD.decode("+/8=")), "err InvalidByte(0, 43) | Invalid symbol 43, offset 0.".to_string());
+    assert_eq!(shown(URL_SAFE_NO_PAD.decode("+/8")), "err InvalidByte(0, 43) | Invalid symbol 43, offset 0.".to_string());
+    assert_eq!(shown(URL_SAFE_NO_PAD.decode("-_8=")), "err InvalidPadding | Invalid padding".to_string());
+    assert_eq!(shown(URL_SAFE_NO_PAD.decode("Zm9=")), "err InvalidPadding | Invalid padding".to_string());
+    assert_eq!(shown(URL_SAFE_NO_PAD.decode("Zm8=")), "err InvalidPadding | Invalid padding".to_string());
+    assert_eq!(shown(URL_SAFE_NO_PAD.decode("Zm8")), "ok [102, 111]".to_string());
+    assert_eq!(shown(URL_SAFE_NO_PAD.decode("=")), "err InvalidByte(0, 61) | Invalid symbol 61, offset 0.".to_string());
+    assert_eq!(shown(URL_SAFE_NO_PAD.decode("Zg===")), "err InvalidByte(2, 61) | Invalid symbol 61, offset 2.".to_string());
+    assert_eq!(shown(URL_SAFE_NO_PAD.decode("Zm9v=")), "err InvalidByte(4, 61) | Invalid symbol 61, offset 4.".to_string());
+    assert_eq!(shown(URL_SAFE_NO_PAD.decode("Zm9v====")), "err InvalidByte(4, 61) | Invalid symbol 61, offset 4.".to_string());
+    assert_eq!(shown(URL_SAFE_NO_PAD.decode("abcde===")), "err InvalidByte(5, 61) | Invalid symbol 61, offset 5.".to_string());
+    assert_eq!(shown(URL_SAFE_NO_PAD.decode("éé")), "err InvalidByte(0, 195) | Invalid symbol 195, offset 0.".to_string());
+    assert_eq!(shown(URL_SAFE_NO_PAD.decode("ab=c")), "err InvalidByte(2, 61) | Invalid symbol 61, offset 2.".to_string());
+    assert_eq!(shown(URL_SAFE_NO_PAD.decode("Zm9vYmFyZm9vYmFy*A==")), "err InvalidByte(16, 42) | Invalid symbol 42, offset 16.".to_string());
+}
+
+#[test]
+fn the_ways_ultraterm_calls_it() {
+    let name = "hi".to_string();
+    assert_eq!(STANDARD.encode(name.as_bytes()), STANDARD.encode(b"hi"));
+    let bytes: Vec<u8> = vec![7, 7, 7];
+    let text = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&bytes);
+    assert_eq!(text, "BwcH".to_string());
+    assert_eq!(URL_SAFE_NO_PAD.decode(&text).ok().unwrap(), bytes);
+    assert_eq!(URL_SAFE_NO_PAD.decode(text.as_str()).unwrap(), bytes);
+    assert_eq!(STANDARD.encode(&bytes[..2]), "Bwc=".to_string());
+    assert!(URL_SAFE.decode("*").or_else(|_| URL_SAFE.decode("Zg==")).is_ok());
+}
+
+fn main() {}
+
+#[test]
+fn takes_what_ultraterm_gives() {
+    let buffer = [97u8, 98, 99, 100];
+    let text = "abc".to_string();
+    let list = vec![97u8, 98, 99];
+    let want = "YWJj".to_string();
+    assert_eq!(STANDARD.encode(&buffer[..3]), want);
+    assert_eq!(STANDARD.encode([97u8, 98, 99]), want);
+    assert_eq!(STANDARD.encode(b"abc"), want);
+    assert_eq!(STANDARD.encode("abc"), want);
+    assert_eq!(STANDARD.encode(text.as_bytes()), want);
+    assert_eq!(STANDARD.encode(&text), want);
+    assert_eq!(STANDARD.encode(&list), want);
+    assert_eq!(STANDARD.encode(list), want);
+    assert_eq!(STANDARD.encode(vec![0; 3]), "AAAA");
+    assert_eq!(STANDARD.encode(text), want);
+    assert_eq!(STANDARD.decode(&want).unwrap(), b"abc");
+    assert_eq!(STANDARD.decode(want.as_bytes()).unwrap(), b"abc".to_vec());
+    assert_eq!(STANDARD.decode(want).map_err(|_| "no".to_string()).unwrap().len(), 3);
+}
+
+fn asked(text: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> { Ok(URL_SAFE_NO_PAD.decode(text).or_else(|_| URL_SAFE.decode(text))?) }
+#[test]
+fn an_error_like_any_other() {
+    assert_eq!(asked("Zg==").unwrap(), b"f");
+    assert_eq!(asked("Z").unwrap_err().to_string(), "Invalid input length: 1");
+}

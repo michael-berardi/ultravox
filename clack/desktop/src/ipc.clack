@@ -1,0 +1,90 @@
+//! What the dispatcher that tools/commands.py writes is made of.
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::Value;
+
+extern "C" {
+    #[axiom]
+    fn desktop_defer() -> i64;
+    #[axiom]
+    fn desktop_resolve(ticket: i64, json: &str) -> i64;
+    #[axiom]
+    fn desktop_reject(ticket: i64, why: &str) -> i64;
+}
+
+/// One call from a page.
+pub struct Call {
+    pub window: String,
+    pub command: String,
+    pub args: Value,
+}
+
+pub fn call(window: String, command: String, payload: String) -> Result<Call, String> {
+    match serde_json::from_str::<Value>(&payload) {
+        Ok(args) => Ok(Call {
+            window: window, command: command, args: args
+        }),
+        Err(error) => Err(format!("invalid args for command `{}`: {}", command, error.to_string())),
+    }
+}
+
+fn read<T: DeserializeOwned>(call: &Call, key: &str, value: Value) -> Result<T, String> {
+    match serde_json::from_value::<T>(value) {
+        Ok(value) => Ok(value),
+        Err(error) => Err(format!("invalid args `{}` for command `{}`: {}", key, call.command, error.to_string())),
+    }
+}
+/// An argument that has to be there.
+pub fn arg<T: DeserializeOwned>(call: &Call, key: &str) -> Result<T, String> {
+    match call.args.get(key) {
+        Some(value) => read(call, key, value.clone()),
+        None => Err(format!("invalid args `{}` for command `{}`: command {} missing required key {}", key, call.command, call.command, key)),
+    }
+}
+/// An `Option`: left out is `None`.
+pub fn optional<T: DeserializeOwned>(call: &Call, key: &str) -> Result<T, String> {
+    match call.args.get(key) {
+        Some(value) => read(call, key, value.clone()),
+        None => read(call, key, Value::Null),
+    }
+}
+
+pub fn json<T: Serialize>(value: T) -> Result<String, String> {
+    match serde_json::to_string(&value) {
+        Ok(text) => Ok(text),
+        Err(error) => Err(error.to_string()),
+    }
+}
+/// A text error is the text itself; any other is its JSON, which src/lib/shell.ts turns back into the object.
+pub fn error<E: Serialize>(error: E) -> String {
+    match serde_json::to_value(error) {
+        Ok(Value::String(text)) => text,
+        Ok(value) => value.to_string(),
+        Err(error) => error.to_string(),
+    }
+}
+
+/// Runs on the main thread, as a plain Tauri command does.
+pub fn now(result: Result<String, String>) -> String {
+    match result {
+        Ok(json) => json,
+        Err(why) => format!("!{}", why),
+    }
+}
+/// Runs on a thread of its own and answers from there, so that the window never waits.
+pub fn later(call: Call, run: fn(&Call) -> Result<String, String>) -> String {
+    let ticket: i64 = unsafe {
+        desktop_defer()
+    };
+    std::thread::spawn(move || {
+        match run(&call) {
+            Ok(json) => unsafe {
+                desktop_resolve(ticket, &json)
+            },
+            Err(why) => unsafe {
+                desktop_reject(ticket, &why)
+            },
+        };
+    });
+    "null".to_string()
+}

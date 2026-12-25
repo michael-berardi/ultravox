@@ -1,0 +1,17 @@
+//! Threads in place of Tokio. A command that waits already has a thread of its own (ipc::later).
+
+pub use std::thread::JoinHandle;
+
+pub fn spawn_blocking<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(work: F) -> JoinHandle<T> {
+    std::thread::spawn(work)
+}
+
+/// Goes on by itself. Tauri's takes a future; until the compiler has `async` this takes the closure that does the same.
+pub fn spawn<F: FnOnce() + Send + 'static>(work: F) {
+    std::thread::spawn(work);
+}
+
+/// A call that waited has its result already.
+pub fn block_on<T>(value: T) -> T {
+    value
+}

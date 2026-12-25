@@ -1,0 +1,23 @@
+[package]
+name = "ultravox"
+version = "0.14.0"
+description = "UltraVox: real-time audio transcription with on-device models, on Bezel."
+entry = "src/lib.clack"
+
+[dependencies]
+desktop = { path = "../desktop" }
+ultravox_core = { path = "../core" }
+ultravox_macos_bridge = { path = "../bridge" }
+libc = { path = "../library/libc" }
+base64_compat = { path = "../compat/base64" }
+chrono = { path = "../compat/chrono" }
+ed25519_dalek = { path = "../compat/ed25519_dalek" }
+keyring = { path = "../compat/keyring" }
+reqwest = { path = "../compat/reqwest" }
+tempfile = { path = "../compat/tempfile" }
+uuid = { path = "../compat/uuid" }
+window_vibrancy = { path = "../compat/window_vibrancy" }
+
+# For `clack test`. In the app this is a package, which sees no features: tools/build.py settles them (--open-source for the stub).
+[features]
+default = []

@@ -47,7 +47,7 @@ export function RecordingSurround({ phase, readLevel, theme }: RecordingSurround
   }, [theme]);
 
   // Visibility changes are infrequent React state; RMS samples never are.
-  // Ancestor hidden/inert changes matter because Tauri keeps views mounted.
+  // Ancestor hidden/inert changes matter because views stay mounted.
   useEffect(() => {
     const element = host.current;
     if (!element) return;

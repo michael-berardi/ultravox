@@ -1,0 +1,23 @@
+//! Materials behind the page. Bezel makes the view and rounds it with the window, so the radius is not used.
+use desktop::window::{Effect, EffectState, EffectsBuilder};
+
+pub type Error = String;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NSVisualEffectMaterial { UnderWindowBackground, FullScreenUI }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NSVisualEffectState { FollowsWindowActiveState, Active, Inactive }
+
+pub fn apply_vibrancy(window: &desktop::WebviewWindow, material: NSVisualEffectMaterial, state: Option<NSVisualEffectState>, _radius: Option<f64>) -> Result<(), String> {
+    let effect = match material {
+        NSVisualEffectMaterial::UnderWindowBackground => Effect::UnderWindowBackground,
+        NSVisualEffectMaterial::FullScreenUI => Effect::FullScreenUI,
+    };
+    let state = match state {
+        Some(NSVisualEffectState::Active) => EffectState::Active,
+        Some(NSVisualEffectState::Inactive) => EffectState::Inactive,
+        _ => EffectState::FollowsWindowActiveState,
+    };
+    window.set_effects(Some(EffectsBuilder::new().effect(effect).state(state).build()))
+}
+pub fn clear_vibrancy(window: &desktop::WebviewWindow) -> Result<(), String> { window.set_effects(None) }

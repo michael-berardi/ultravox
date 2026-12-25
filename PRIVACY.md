@@ -12,7 +12,7 @@ UltraVox sends no telemetry, analytics or crash reports. Transcription and dicti
 
 ## Your data
 
-Your data lives in the Tauri application data directory for `com.paretocybernetics.ultravox` (`~/Library/Application Support/com.paretocybernetics.ultravox/` on macOS). You can override it with `ULTRAVOX_DATA_DIR`. Versions before 0.13.8 used a different identifier; on first launch 0.13.8 moves that data directory and its preferences here, unless `ULTRAVOX_DATA_DIR` is set. UltraVox keeps it until you delete it:
+Your data lives in the application data directory for `com.paretocybernetics.ultravox` (`~/Library/Application Support/com.paretocybernetics.ultravox/` on macOS). You can override it with `ULTRAVOX_DATA_DIR`. Versions before 0.13.8 used a different identifier; on first launch 0.13.8 moves that data directory and its preferences here, unless `ULTRAVOX_DATA_DIR` is set. UltraVox keeps it until you delete it:
 
 | What | Where | Kept |
 | --- | --- | --- |
@@ -28,7 +28,7 @@ On Unix, the default app data directory is 0700, so everything inside it is priv
 
 ## Everything else UltraVox writes, and how long it lasts
 
-None of these files is your data. Each one is removed on the normal path. As a backstop for a crash or a force quit, normal builds sweep leftovers older than their limit once the app has been running for a minute, so they clean this local sandbox of expired leftovers. Development `mirror-debug` builds skip startup services, including this sweep; they are disposable QA builds, not installed releases.
+None of these files is your data. Each one is removed on the normal path. As a backstop for a crash or a force quit, normal builds sweep leftovers older than their limit once the app has been running for a minute, so they clean this local sandbox of expired leftovers.
 
 | Write | Where | Lifetime |
 | --- | --- | --- |
@@ -36,15 +36,14 @@ None of these files is your data. Each one is removed on the normal path. As a b
 | One-time legacy-migration notice | `legacy-migration-v1.json` beside the settings file | Kept until you delete the app data directory; the migration retry rewrites it in place |
 | Atomic-write temporaries (`settings.toml.tmp-*`, `update-preferences.json*.tmp`, `update-check.json*.tmp`, `legacy-migration-v1.json.migrate.tmp`, `settings.toml.migrate.tmp`, `update-preferences.json.migrate.tmp`, `update-check.json.migrate.tmp`, `voices.*.tmp`) | Beside the file they replace | Renamed into place right away; swept after 1 hour. Only those exact `.migrate.tmp` names are swept, because you can choose the data directory: any other `*.migrate.tmp` file there is left alone. Deeper migration leftovers are retried by that one-time migration at the next launch |
 | Update download staging (`ultravox-update-<id>/`) | System temporary directory | Deleted on every outcome (success, failure, refusal); swept after 1 hour |
-| Rollback copy of the previous version (`.UltraVox.previous-<pid>.app`, or `<name>.AppImage.previous` on Linux) | Beside the installed app | Deleted once the new version is healthy, and again after it has run for 1 minute |
+| Rollback copy of the previous version (`.UltraVox.previous-<pid>.app`) | Beside the installed app | Deleted once the new version is healthy, and again after it has run for 1 minute |
 | Older Light/Pro edition bundles (`UltraVox Light.app`, `UltraVox Pro.app`) | `/Applications`, `~/Applications` | Moved to the Trash at launch when not running |
 | Interrupted UltraVox model downloads (`phonon-2.bps.tar.zst.part`, `phonon-2.partial`, `fluidaudio-multilingual-v3.bin.part`, `ggml-base.bin.part`, and `fluidaudio-multilingual-v3.part` / `ggml-base.part` from builds before 0.13.7) | `models/`, including a folder you chose and share | Replaced by a finished download; only these exact UltraVox staging names are swept after 24 hours. Other `.part`, `.partial` and `.tmp` files in a shared folder are left alone |
 | Media import working files | `recordings/.imports/` | Deleted after each import and at every launch |
 | Retex output (`ultravox-retex-<id>.stdout` / `.stderr`, Pro on macOS) | System temporary directory | Deleted after each vocabulary refresh; swept after 1 hour |
 | Voice socket and its owner file | Per-user temporary directory (`com.paretocybernetics.ultravox/`) | While UltraVox runs; removed on quit and replaced at the next launch |
-| WebView website data (local storage, cookies and web cache) | Tauri's webview data for identifier `com.paretocybernetics.ultravox`: `~/Library/WebKit/com.paretocybernetics.ultravox/` on macOS (WebKit), or `EBWebView` under `%LOCALAPPDATA%\com.paretocybernetics.ultravox\` on Windows (WebView2) | Managed by the webview, not by UltraVox's sweep. Persists across launches until the webview expires it or you delete the folder; UltraVox writes settings and transcripts to the files above, not to webview storage |
+| WebView website data (local storage, cookies and web cache) | The webview's data for identifier `com.paretocybernetics.ultravox`: `~/Library/WebKit/com.paretocybernetics.ultravox/` (WebKit) | Managed by the webview, not by UltraVox's sweep. Persists across launches until the webview expires it or you delete the folder; UltraVox writes settings and transcripts to the files above, not to webview storage |
 | `ultravox-control` smoke-test scratch (`ultravox-import-smoke-*.wav`, `ultravox-control-models-*/`, `ultravox-control-shortcut-*/`) | System temporary directory | The `.wav` is deleted when the command finishes, and swept after 1 hour. The folders are kept for inspection and swept after 24 hours. |
-| Development mirror sandbox (`ultravox-mirror-<id>/`, mirror-debug builds only) | System temporary directory | Deleted on close; swept after 24 hours |
 
 UltraVox writes no log file. Errors go to the app's own stderr, and never include transcripts or secrets.
 
@@ -58,6 +57,6 @@ Manual dictionary text never leaves the device. On macOS with Pro unlocked, Ultr
 - Voice Studio deletes a voice and its embedding when you delete it there.
 - To remove everything else, quit UltraVox and delete the application data directory. That includes settings, update preferences, Voice Studio data and models. Also delete `update-check.json` from the cache directory.
 - Pro credentials stay in the system credential store until you remove them there.
-- To clear webview data too, quit UltraVox and delete `~/Library/WebKit/com.paretocybernetics.ultravox/` on macOS, or the `EBWebView` folder under `%LOCALAPPDATA%\com.paretocybernetics.ultravox\` on Windows. The webview recreates its store when needed; UltraVox's sweep does not delete it.
+- To clear webview data too, quit UltraVox and delete `~/Library/WebKit/com.paretocybernetics.ultravox/`. The webview recreates its store when needed; UltraVox's sweep does not delete it.
 - Versions before 0.13.8 used a different identifier. Their cache and webview folders (named after that identifier under `~/Library/Caches/` and `~/Library/WebKit/`) are not moved; delete them by hand.
 - Exported files, backups and files you supplied for import live outside these directories. Delete them separately.

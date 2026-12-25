@@ -1,0 +1,182 @@
+//! The part of keyring 3 (apple-native) that UltraTerm uses, under the same names. As the crate does: generic passwords by service
+//! and account in the user's default keychain, so items made by either one are the items of the other.
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug)]
+pub enum Error {
+    /// The system's words are in the box.
+    PlatformFailure(Box<dyn std::error::Error + Send + Sync>),
+    NoStorageAccess(Box<dyn std::error::Error + Send + Sync>),
+    NoEntry,
+    BadEncoding(Vec<u8>),
+    TooLong(String, u32),
+    Invalid(String, String),
+}
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::PlatformFailure(why) => write!(f, "Platform secure storage failure: {}", why),
+            Error::NoStorageAccess(why) => write!(f, "Couldn't access platform secure storage: {}", why),
+            Error::NoEntry => write!(f, "No matching entry found in secure storage"),
+            Error::BadEncoding(_) => write!(f, "Data is not UTF-8 encoded"),
+            Error::TooLong(name, len) => write!(f, "Attribute '{}' is longer than platform limit of {} chars", name, len),
+            Error::Invalid(attr, reason) => write!(f, "Attribute {} is invalid: {}", attr, reason),
+        }
+    }
+}
+impl std::error::Error for Error {}
+
+pub mod credential {
+    /// A store for one secret. `keyring` has one for the Keychain; a program can give `Entry` its own.
+    pub trait CredentialApi {
+        fn set_secret(&self, secret: &[u8]) -> crate::Result<()>;
+        fn get_secret(&self) -> crate::Result<Vec<u8>>;
+        fn delete_credential(&self) -> crate::Result<()>;
+        fn set_password(&self, password: &str) -> crate::Result<()> { self.set_secret(password.as_bytes()) }
+        fn get_password(&self) -> crate::Result<String> { crate::decoded(self.get_secret()?) }
+        fn debug_fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Credential") }
+    }
+}
+
+/// The text, or `BadEncoding` with the bytes.
+fn decoded(mut bytes: Vec<u8>) -> Result<String> {
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(text) => text.to_string(),
+        Err(_) => return Err(Error::BadEncoding(bytes)),
+    };
+    keychain::wipe(&mut bytes);
+    Ok(text)
+}
+
+// The keychain package says "Keychain: cannot read 'service' for 'account': <the system's words> (status N)".
+fn failure(message: String) -> Error {
+    let mut status: i64 = 0;
+    let mut words = message.clone();
+    match message.rfind(" (status ") {
+        Some(at) => {
+            let digits = message[at + 9..message.len() - 1].to_string();
+            // The statuses are negative whole numbers.
+            let mut n: i64 = 0;
+            for c in digits.chars() {
+                if c >= '0' && c <= '9' {
+                    n = n * 10 - ((c as u32 - '0' as u32) as i64);
+                }
+            }
+            status = n;
+            let head = message[..at].to_string();
+            match head.rfind("': ") {
+                Some(from) => words = head[from + 3..].to_string(),
+                None => words = head,
+            }
+        }
+        None => {}
+    }
+    // errSecNotAvailable, errSecReadOnly, errSecNoSuchKeychain, errSecInvalidKeychain, as the crate sorts them
+    if status == -25291 || status == -25292 || status == -25294 || status == -25295 {
+        Error::NoStorageAccess(Box::new(std::io::Error::other(words)))
+    } else if status == -25300 {
+        Error::NoEntry
+    } else {
+        Error::PlatformFailure(Box::new(std::io::Error::other(words)))
+    }
+}
+
+struct Item {
+    file: String,
+    service: String,
+    account: String,
+}
+
+impl Item {
+    fn store(&self) -> keychain::Keychain {
+        if self.file.is_empty() {
+            keychain::login()
+        } else {
+            keychain::at(self.file.as_str())
+        }
+    }
+}
+
+impl credential::CredentialApi for Item {
+    fn set_secret(&self, secret: &[u8]) -> Result<()> {
+        let mut bytes = secret.to_vec();
+        let done = self.store().set_secret(self.service.as_str(), self.account.as_str(), &bytes);
+        keychain::wipe(&mut bytes);
+        match done {
+            Ok(_) => Ok(()),
+            Err(why) => Err(failure(why)),
+        }
+    }
+
+    fn get_secret(&self) -> Result<Vec<u8>> {
+        match self.store().get_secret(self.service.as_str(), self.account.as_str()) {
+            Ok(Some(bytes)) => Ok(bytes),
+            Ok(None) => Err(Error::NoEntry),
+            Err(why) => Err(failure(why)),
+        }
+    }
+
+    fn delete_credential(&self) -> Result<()> {
+        match self.store().delete(self.service.as_str(), self.account.as_str()) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Error::NoEntry),
+            Err(why) => Err(failure(why)),
+        }
+    }
+}
+
+/// One secret, named by a service and a user.
+pub struct Entry {
+    inner: Box<dyn credential::CredentialApi + Send + Sync>,
+}
+
+fn item(file: &str, service: &str, user: &str) -> Result<Entry> {
+    if service.is_empty() {
+        return Err(Error::Invalid("service".to_string(), "cannot be empty".to_string()));
+    }
+    if user.is_empty() {
+        return Err(Error::Invalid("user".to_string(), "cannot be empty".to_string()));
+    }
+    let made: Box<dyn credential::CredentialApi + Send + Sync> = Box::new(Item { file: file.to_string(), service: service.to_string(), account: user.to_string() });
+    Ok(Entry { inner: made })
+}
+
+impl Entry {
+    /// The item in the user's default (login) keychain. Nothing is read or written until it is asked for.
+    pub fn new(service: &str, user: &str) -> Result<Entry> {
+        item("", service, user)
+    }
+
+    /// The same item in the keychain file at `path`, which has to exist. Not in the crate; the tests use it.
+    pub fn new_in_file(path: &str, service: &str, user: &str) -> Result<Entry> {
+        if path.is_empty() {
+            return Err(Error::Invalid("target".to_string(), "cannot be empty".to_string()));
+        }
+        item(path, service, user)
+    }
+
+    pub fn new_with_credential(credential: Box<dyn credential::CredentialApi + Send + Sync>) -> Entry {
+        Entry { inner: credential }
+    }
+
+    pub fn set_password(&self, password: &str) -> Result<()> {
+        self.inner.set_password(password)
+    }
+
+    pub fn set_secret(&self, secret: &[u8]) -> Result<()> {
+        self.inner.set_secret(secret)
+    }
+
+    pub fn get_password(&self) -> Result<String> {
+        self.inner.get_password()
+    }
+
+    pub fn get_secret(&self) -> Result<Vec<u8>> {
+        self.inner.get_secret()
+    }
+
+    pub fn delete_credential(&self) -> Result<()> {
+        self.inner.delete_credential()
+    }
+}

@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getCurrentWindow, listen } from "./lib/platform";
 import { MainWindow } from "./pages/MainWindow";
 import { VoiceStudioPage } from "@pro";
 import { SettingsPage, type SettingsTab } from "./pages/SettingsPage";

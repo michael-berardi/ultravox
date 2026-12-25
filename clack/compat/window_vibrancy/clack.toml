@@ -1,0 +1,7 @@
+[package]
+name = "window_vibrancy"
+version = "0.6.0"
+description = "The part of the Rust window-vibrancy crate that UltraVox uses, on Bezel's window materials."
+
+[dependencies]
+desktop = { path = "../../desktop" }

@@ -1,0 +1,11 @@
+[package]
+name = "ultravox_macos_bridge"
+version = "0.14.0"
+description = "The macOS side of UltraVox (hotkeys, paste, caret, indicator, permissions, meeting capture, speech), through the C interface of its Swift library."
+
+[dependencies]
+
+[build]
+c_sources = ["c/bridge.c"]
+# tools/bridge.py makes it. What Swift itself needs is named in its objects.
+link_libs = ["lib/libUltraVoxMacOSBridge.a", "c++"]

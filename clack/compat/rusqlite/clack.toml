@@ -1,0 +1,7 @@
+[package]
+name = "rusqlite"
+version = "0.40.1"
+description = "The part of the rusqlite crate that UltraTerm uses, on the sqlite package."
+
+[dependencies]
+sqlite = { path = "../../library/sqlite" }

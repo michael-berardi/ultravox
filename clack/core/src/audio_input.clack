@@ -1,0 +1,34 @@
+//! Validated engine input, independent of the caller's filename extension.
+//! The work is done by native/c/decode.c: RIFF/WAVE is told by its bytes and checked as a whole, other media (including Ogg/Opus
+//! voice notes) and any other WAV become mono 16 kHz PCM16 in a private temporary folder. The source is only read.
+
+use crate::audio::{native_error, AudioError};
+use std::path::{Path, PathBuf};
+
+/// A caller-owned WAV or a private temporary normalized WAV. Dropping this
+/// value removes only the temporary directory, never the caller's source.
+#[derive(Debug)]
+pub struct TranscriptionAudio {
+    path: PathBuf,
+    source: PathBuf,
+}
+
+impl TranscriptionAudio {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TranscriptionAudio {
+    fn drop(&mut self) {
+        uvnative::release_audio(&self.path.to_string_lossy(), &self.source.to_string_lossy());
+    }
+}
+
+pub fn prepare_transcription_audio(source: &Path) -> Result<TranscriptionAudio, AudioError> {
+    let path = uvnative::prepare_audio(&source.to_string_lossy()).map_err(|e| native_error(e))?;
+    Ok(TranscriptionAudio {
+        path: PathBuf::from(path),
+        source: source.to_path_buf(),
+    })
+}

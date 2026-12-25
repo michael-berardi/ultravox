@@ -1,0 +1,180 @@
+//! The part of tempfile 3.27 that UltraTerm uses, under the same names.
+use std::ffi::{OsStr, OsString};
+use std::fs::{DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+const LETTERS: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+/// The crate says which file an error is about, and so does this. As there, such an error has a kind but no number.
+fn at(e: io::Error, path: &Path) -> io::Error { io::Error::new(e.kind(), format!("{} at path {:?}", e, path)) }
+
+/// `make` with new names below `base`, until one is not taken.
+fn create<R>(base: &Path, start: &OsStr, end: &OsStr, random: usize, make: impl Fn(&Path) -> io::Result<R>) -> io::Result<R> {
+    // An absolute path stays good when the current folder changes.
+    let base: PathBuf = if base.is_absolute() { base.to_path_buf() } else { std::env::current_dir()?.join(base) };
+    let letters = LETTERS.as_bytes();
+    let mut source = File::open("/dev/urandom")?;
+    let tries = if random == 0 { 1 } else { 65536 };
+    for _ in 0..tries {
+        let mut middle = String::new();
+        while middle.len() < random {
+            let mut one = [0u8; 1];
+            source.read_exact(&mut one)?;
+            // 248 is four times 62: every letter is as likely as the others.
+            if one[0] < 248 { middle.push(letters[(one[0] % 62) as usize] as char); }
+        }
+        let mut name: OsString = start.to_os_string();
+        name.push(&middle);
+        name.push(end);
+        let path = base.join(&name);
+        match make(&path) {
+            Ok(made) => return Ok(made),
+            Err(e) => if e.kind() != io::ErrorKind::AlreadyExists || random == 0 { return Err(at(e, &path)); }
+        }
+    }
+    Err(at(io::Error::new(io::ErrorKind::AlreadyExists, "too many temporary files exist"), &base))
+}
+
+fn make_dir(parent: &Path, start: &OsStr, end: &OsStr, random: usize) -> io::Result<TempDir> {
+    create(parent, start, end, random, |path| {
+        DirBuilder::new().mode(0o700).create(path)?;
+        Ok(TempDir { path: path.to_path_buf(), armed: true })
+    })
+}
+fn make_file(parent: &Path, start: &OsStr, end: &OsStr, random: usize) -> io::Result<NamedTempFile> {
+    create(parent, start, end, random, |path| {
+        let file = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(path)?;
+        Ok(NamedTempFile { path: TempPath { path: path.to_path_buf(), armed: true }, file: file })
+    })
+}
+
+// ---- folders ----
+
+/// Removed with everything in it when dropped.
+pub struct TempDir {
+    path: PathBuf,
+    armed: bool,
+}
+impl TempDir {
+    pub fn new() -> io::Result<TempDir> { Builder::new().tempdir() }
+    pub fn new_in<P: AsRef<Path>>(dir: P) -> io::Result<TempDir> { Builder::new().tempdir_in(dir) }
+    pub fn path(&self) -> &Path { &self.path }
+    /// The folder stays.
+    pub fn keep(mut self) -> PathBuf {
+        self.armed = false;
+        self.path.clone()
+    }
+    pub fn close(mut self) -> io::Result<()> {
+        self.armed = false;
+        std::fs::remove_dir_all(&self.path).map_err(|e| at(e, &self.path))
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        if self.armed { let _ = std::fs::remove_dir_all(&self.path); }
+    }
+}
+impl AsRef<Path> for TempDir {
+    fn as_ref(&self) -> &Path { &self.path }
+}
+impl std::fmt::Debug for TempDir {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "TempDir {{ path: {:?} }}", self.path) }
+}
+
+pub fn tempdir() -> io::Result<TempDir> { TempDir::new() }
+pub fn tempdir_in<P: AsRef<Path>>(dir: P) -> io::Result<TempDir> { TempDir::new_in(dir) }
+
+// ---- files ----
+
+/// The name of a file, which is removed when this is dropped.
+struct TempPath {
+    path: PathBuf,
+    armed: bool,
+}
+impl Drop for TempPath {
+    fn drop(&mut self) {
+        if self.armed { let _ = std::fs::remove_file(&self.path); }
+    }
+}
+
+/// Removed when dropped, unless `persist` moved it.
+pub struct NamedTempFile {
+    path: TempPath,
+    file: File,
+}
+impl NamedTempFile {
+    pub fn new() -> io::Result<NamedTempFile> { Builder::new().tempfile() }
+    pub fn new_in<P: AsRef<Path>>(dir: P) -> io::Result<NamedTempFile> { Builder::new().tempfile_in(dir) }
+    pub fn path(&self) -> &Path { &self.path.path }
+    pub fn as_file(&self) -> &File { &self.file }
+    pub fn as_file_mut(&mut self) -> &mut File { &mut self.file }
+    pub fn close(self) -> io::Result<()> {
+        let NamedTempFile { mut path, file } = self;
+        path.armed = false;
+        drop(file);
+        std::fs::remove_file(&path.path).map_err(|e| at(e, &path.path))
+    }
+
+    /// Renames the file to `new_path`, replacing what is there. What could not be moved comes back in the error.
+    pub fn persist<P: AsRef<Path>>(self, new_path: P) -> Result<File, PersistError> {
+        let NamedTempFile { mut path, file } = self;
+        match std::fs::rename(&path.path, new_path) {
+            Ok(_) => {
+                path.armed = false;
+                Ok(file)
+            }
+            Err(e) => Err(PersistError { error: e, file: NamedTempFile { path: path, file: file } }),
+        }
+    }
+}
+impl AsRef<Path> for NamedTempFile {
+    fn as_ref(&self) -> &Path { &self.path.path }
+}
+impl std::fmt::Debug for NamedTempFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "NamedTempFile({:?})", self.path.path) }
+}
+impl Read for NamedTempFile {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> { self.file.read(out).map_err(|e| at(e, &self.path.path)) }
+}
+impl Write for NamedTempFile {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> { self.file.write(data).map_err(|e| at(e, &self.path.path)) }
+    fn flush(&mut self) -> io::Result<()> { self.file.flush().map_err(|e| at(e, &self.path.path)) }
+}
+impl Seek for NamedTempFile {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> { self.file.seek(to).map_err(|e| at(e, &self.path.path)) }
+}
+
+pub struct PersistError {
+    pub error: io::Error,
+    pub file: NamedTempFile,
+}
+impl std::fmt::Display for PersistError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "failed to persist temporary file: {}", self.error) }
+}
+impl std::fmt::Debug for PersistError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "PersistError({:?})", self.error) }
+}
+impl std::error::Error for PersistError {}
+impl From<PersistError> for io::Error {
+    fn from(e: PersistError) -> io::Error { e.error }
+}
+
+// ---- Builder ----
+
+pub struct Builder {
+    start: OsString,
+    end: OsString,
+    random: usize,
+}
+impl Builder {
+    pub fn new() -> Builder { Builder { start: OsString::from(".tmp"), end: OsString::new(), random: 6 } }
+    pub fn prefix<S: AsRef<OsStr>>(&mut self, prefix: S) -> &mut Builder { self.start = prefix.as_ref().to_os_string(); self }
+    pub fn suffix<S: AsRef<OsStr>>(&mut self, suffix: S) -> &mut Builder { self.end = suffix.as_ref().to_os_string(); self }
+    pub fn rand_bytes(&mut self, count: usize) -> &mut Builder { self.random = count; self }
+    pub fn tempdir(&self) -> io::Result<TempDir> { self.tempdir_in(std::env::temp_dir()) }
+    pub fn tempdir_in<P: AsRef<Path>>(&self, dir: P) -> io::Result<TempDir> { make_dir(dir.as_ref(), &self.start, &self.end, self.random) }
+    pub fn tempfile(&self) -> io::Result<NamedTempFile> { self.tempfile_in(std::env::temp_dir()) }
+    pub fn tempfile_in<P: AsRef<Path>>(&self, dir: P) -> io::Result<NamedTempFile> { make_file(dir.as_ref(), &self.start, &self.end, self.random) }
+}

@@ -1,0 +1,278 @@
+// Standard base64 and hex are in the standard library: std::encoding::base64 and std::encoding::hex.
+extern "C" {
+    #[axiom]
+    fn clk_enc_random(n: i64, out: &mut Vec<u8>) -> bool;
+}
+
+fn text_of(ascii: &Vec<u8>) -> String {
+    let mut s = String::new();
+    for b in ascii {
+        s.push(b as char);
+    }
+    s
+}
+
+fn url_char(v: i64) -> u8 {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    alphabet.as_bytes()[v as usize]
+}
+
+fn url_value(c: u8) -> i64 {
+    if c >= 65 && c <= 90 {
+        c as i64 - 65
+    } else if c >= 97 && c <= 122 {
+        c as i64 - 71
+    } else if c >= 48 && c <= 57 {
+        c as i64 + 4
+    } else if c == 45 {
+        62
+    } else if c == 95 {
+        63
+    } else {
+        -1
+    }
+}
+
+/// URL-safe base64 without `=`.
+pub fn url_encode(data: &Vec<u8>) -> String {
+    let mut out: Vec<u8> = Vec::new();
+    let mut bits: i64 = 0;
+    let mut held: i64 = 0;
+    for b in data {
+        held = (held % 64) * 256 + b as i64;
+        bits += 8;
+        while bits >= 6 {
+            bits -= 6;
+            out.push(url_char((held >> bits) % 64));
+        }
+    }
+    if bits > 0 {
+        out.push(url_char((held << (6 - bits)) % 64));
+    }
+    text_of(&out)
+}
+
+fn decode(bytes: &Vec<u8>, n: usize) -> Result<Vec<u8>, String> {
+    if n % 4 == 1 {
+        return Err("base64 text has an impossible length".to_string());
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut bits: i64 = 0;
+    let mut held: i64 = 0;
+    let mut i: usize = 0;
+    while i < n {
+        let v = url_value(bytes[i]);
+        if v < 0 {
+            return Err(format!("character {} is not URL-safe base64", i));
+        }
+        held = (held % 256) * 64 + v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((held >> bits) % 256) as u8);
+        }
+        i += 1;
+    }
+    if bits > 0 && held % (1 << bits) != 0 {
+        return Err("base64 text has bits left over".to_string());
+    }
+    Ok(out)
+}
+
+fn bytes_of(text: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for b in text.as_bytes() {
+        out.push(*b);
+    }
+    out
+}
+
+/// URL-safe base64 without `=`; padding is an error.
+pub fn url_decode(text: &str) -> Result<Vec<u8>, String> {
+    let b = bytes_of(text);
+    decode(&b, b.len())
+}
+
+/// URL-safe base64 that has its `=` padding.
+pub fn url_decode_padded(text: &str) -> Result<Vec<u8>, String> {
+    let b = bytes_of(text);
+    let mut n = b.len();
+    if n % 4 != 0 {
+        return Err("padded base64 text must be a multiple of 4 long".to_string());
+    }
+    if n > 0 && b[n - 1] == 61 {
+        n -= 1;
+    }
+    if n > 0 && b[n - 1] == 61 {
+        n -= 1;
+    }
+    decode(&b, n)
+}
+
+/// Bytes from the operating system's random source, at most 16 MiB.
+pub fn random_bytes(n: i64) -> Result<Vec<u8>, String> {
+    if n < 0 || n > 16777216 {
+        return Err(format!("cannot get {} random bytes: 0 to 16 MiB", n));
+    }
+    let mut out: Vec<u8> = Vec::new();
+    if !unsafe {
+        clk_enc_random(n, &mut out)
+    } {
+        return Err("cannot get random bytes".to_string());
+    }
+    Ok(out)
+}
+
+fn v4_bytes() -> Vec<u8> {
+    let mut b = random_bytes(16).unwrap();
+    b[6] = (b[6] % 16) + 64;
+    b[8] = (b[8] % 64) + 128;
+    b
+}
+
+fn hex_of(b: &Vec<u8>, dashes: bool) -> String {
+    let digits = "0123456789abcdef".as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    for (i, x) in b.iter().enumerate() {
+        if dashes && (i == 4 || i == 6 || i == 8 || i == 10) {
+            out.push(45);
+        }
+        out.push(digits[(x / 16) as usize]);
+        out.push(digits[(x % 16) as usize]);
+    }
+    text_of(&out)
+}
+
+/// A random UUID, lower case with dashes. Stops the program if the system has no random bytes.
+pub fn uuid_v4() -> String {
+    let b = v4_bytes();
+    hex_of(&b, true)
+}
+
+/// A random UUID as 32 hex digits.
+pub fn uuid_v4_simple() -> String {
+    let b = v4_bytes();
+    hex_of(&b, false)
+}
+
+fn hex_value(c: u8) -> i64 {
+    if c >= 48 && c <= 57 {
+        c as i64 - 48
+    } else if c >= 97 && c <= 102 {
+        c as i64 - 87
+    } else if c >= 65 && c <= 70 {
+        c as i64 - 55
+    } else {
+        -1
+    }
+}
+
+/// Reads a UUID written with or without dashes, in braces or as `urn:uuid:`, and prints it lower case with dashes.
+pub fn uuid_parse(text: &str) -> Result<String, String> {
+    let all = bytes_of(text);
+    let n = all.len();
+    let mut from: usize = 0;
+    let mut to: usize = n;
+    if n == 38 && all[0] == 123 && all[37] == 125 {
+        from = 1;
+        to = 37;
+    } else if n == 45 && text.starts_with("urn:uuid:") {
+        from = 9;
+    }
+    let len = to - from;
+    if len != 36 && !(len == 32 && n == 32) {
+        return Err("a UUID is 32 hex digits, or 36 characters with dashes".to_string());
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut high: i64 = -1;
+    let mut i: usize = 0;
+    while i < len {
+        let c = all[from + i];
+        if len == 36 && (i == 8 || i == 13 || i == 18 || i == 23) {
+            if c != 45 {
+                return Err("a UUID has a dash in the wrong place".to_string());
+            }
+        } else {
+            let v = hex_value(c);
+            if v < 0 {
+                return Err("a UUID has a character that is not a hex digit".to_string());
+            }
+            if high < 0 {
+                high = v;
+            } else {
+                out.push((high * 16 + v) as u8);
+                high = -1;
+            }
+        }
+        i += 1;
+    }
+    Ok(hex_of(&out, true))
+}
+
+/// The version digit of a UUID.
+pub fn uuid_version(text: &str) -> Option<i64> {
+    match uuid_parse(text) {
+        Ok(u) => Some(hex_value(u.as_bytes()[14])),
+        Err(_) => None,
+    }
+}
+
+#[test]
+fn url_base64_round_trips() {
+    let cases = vec!["", "f", "fo", "foo", "foob", "fooba", "foobar"];
+    let want = vec!["", "Zg", "Zm8", "Zm9v", "Zm9vYg", "Zm9vYmE", "Zm9vYmFy"];
+    for (i, c) in cases.iter().enumerate() {
+        let b = bytes_of(c);
+        assert_eq!(url_encode(&b), want[i]);
+        assert_eq!(url_decode(want[i]).unwrap().len(), b.len());
+    }
+    let high: Vec<u8> = vec![251, 255, 254];
+    assert_eq!(url_encode(&high), "-__-");
+    assert_eq!(url_decode("-__-").unwrap()[0], 251);
+    assert_eq!(url_decode_padded("Zg==").unwrap()[0], 102);
+}
+
+#[test]
+fn bad_base64_is_refused() {
+    assert!(url_decode("Zg==").is_err());
+    assert!(url_decode("a").is_err());
+    assert!(url_decode("ab+/").is_err());
+    assert!(url_decode("Zh").is_err());
+}
+
+#[test]
+fn uuids() {
+    let a = uuid_v4();
+    let b = uuid_v4();
+    assert!(a != b);
+    assert_eq!(a.len(), 36);
+    assert_eq!(uuid_v4_simple().len(), 32);
+    assert_eq!(uuid_version(&a).unwrap(), 4);
+    let c = a.as_bytes()[19];
+    assert!(c == 56 || c == 57 || c == 97 || c == 98);
+    assert_eq!(uuid_parse("{550E8400-E29B-41D4-A716-446655440000}").unwrap(), "550e8400-e29b-41d4-a716-446655440000");
+    assert_eq!(uuid_parse("550e8400e29b41d4a716446655440000").unwrap(), "550e8400-e29b-41d4-a716-446655440000");
+    assert!(uuid_parse("550e8400-e29b-41d4-a716-44665544000").is_err());
+    assert!(uuid_parse("550e8400xe29b-41d4-a716-446655440000").is_err());
+}
+
+#[test]
+fn random_sizes() {
+    assert_eq!(random_bytes(0).unwrap().len(), 0);
+    let a = random_bytes(1000).unwrap();
+    assert_eq!(a.len(), 1000);
+    assert!(url_encode(&a) != url_encode(&random_bytes(1000).unwrap()));
+    assert!(random_bytes(-1).is_err());
+    assert!(random_bytes(16777217).is_err());
+    assert!(random_bytes(9223372036854775807).is_err());
+}
+
+#[test]
+fn padding_in_the_wrong_place() {
+    let bad = vec!["=", "====", "A===", "Zg=", "Zg==Zg==", "=Zg=", "Zh==", "Zm9v===="];
+    for b in bad {
+        assert!(url_decode_padded(b).is_err());
+    }
+    assert_eq!(url_decode_padded("Zm8=").unwrap().len(), 2);
+    assert_eq!(url_decode_padded("").unwrap().len(), 0);
+}

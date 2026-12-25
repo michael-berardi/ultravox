@@ -1,0 +1,615 @@
+// Written by tools/commands.py from the functions marked #[command]. Do not edit.
+use desktop::ipc::{self, Call};
+
+#[no_mangle]
+pub extern "C" fn desktop_app_command(window: String, command: String, payload: String) -> String {
+    if !(window == "main" || window == "meeting-reminder") {
+        return format!("!Command {} not allowed on window {}", command, window);
+    }
+    // C only lends these texts, and the compiler does not know: hand on copies.
+    let call = match ipc::call(window.clone(), command.clone(), payload.clone()) {
+        Ok(call) => call,
+        Err(why) => return format!("!{}", why),
+    };
+    match call.command.as_str() {
+        "activate_distribution_access" => ipc::later(call, activate_distribution_access),
+        "bootstrap_distribution_access" => ipc::later(call, bootstrap_distribution_access),
+        "bridge_version" => ipc::now(bridge_version(&call)),
+        "cancel_download" => ipc::now(cancel_download(&call)),
+        "check_for_update" => ipc::later(call, check_for_update),
+        "choose_retex_vaults" => ipc::later(call, choose_retex_vaults),
+        "claim_update_notice" => ipc::now(claim_update_notice(&call)),
+        "copy_to_clipboard" => ipc::now(copy_to_clipboard(&call)),
+        "delete_all_recordings" => ipc::later(call, delete_all_recordings),
+        "delete_recording" => ipc::later(call, delete_recording),
+        "dictionary_skill_info" => ipc::now(dictionary_skill_info(&call)),
+        "distribution_access_status" => ipc::later(call, distribution_access_status),
+        "export_recording" => ipc::now(export_recording(&call)),
+        "forward_voice_trigger" => ipc::now(forward_voice_trigger(&call)),
+        "frontmost_app" => ipc::now(frontmost_app(&call)),
+        "get_app_info" => ipc::now(get_app_info(&call)),
+        "get_app_status" => ipc::later(call, get_app_status),
+        "get_audio_devices" => ipc::later(call, get_audio_devices),
+        "get_audio_input_config" => ipc::now(get_audio_input_config(&call)),
+        "get_caret_position" => ipc::now(get_caret_position(&call)),
+        "get_download_progress" => ipc::now(get_download_progress(&call)),
+        "get_downloads" => ipc::now(get_downloads(&call)),
+        "get_input_level" => ipc::later(call, get_input_level),
+        "get_legacy_migration_notice" => ipc::now(get_legacy_migration_notice(&call)),
+        "get_model_catalog" => ipc::now(get_model_catalog(&call)),
+        "get_model_progress" => ipc::now(get_model_progress(&call)),
+        "get_pending_meeting_detection" => ipc::later(call, get_pending_meeting_detection),
+        "get_permission_status" => ipc::now(get_permission_status(&call)),
+        "get_pro_status" => ipc::now(get_pro_status(&call)),
+        "get_recording" => ipc::now(get_recording(&call)),
+        "get_settings" => ipc::later(call, get_settings),
+        "get_shortcut_settings" => ipc::now(get_shortcut_settings(&call)),
+        "get_transcription_status" => ipc::now(get_transcription_status(&call)),
+        "get_update_check_status" => ipc::now(get_update_check_status(&call)),
+        "get_update_preferences" => ipc::now(get_update_preferences(&call)),
+        "hide_indicator" => ipc::now(hide_indicator(&call)),
+        "import_file" => ipc::later(call, import_file),
+        "import_url" => ipc::later(call, import_url),
+        "install_update" => ipc::later(call, install_update),
+        "is_model_downloaded" => ipc::now(is_model_downloaded(&call)),
+        "list_recordings" => ipc::now(list_recordings(&call)),
+        "open_permission_settings" => ipc::now(open_permission_settings(&call)),
+        "prepare_model" => ipc::later(call, prepare_model),
+        "register_device_license" => ipc::later(call, register_device_license),
+        "request_permission" => ipc::later(call, request_permission),
+        "respond_meeting_detection" => ipc::later(call, respond_meeting_detection),
+        "retry_transcription" => ipc::later(call, retry_transcription),
+        "reveal_dictionary_skill" => ipc::now(reveal_dictionary_skill(&call)),
+        "revoke_retex_vault" => ipc::now(revoke_retex_vault(&call)),
+        "scan_retex_dictionary" => ipc::later(call, scan_retex_dictionary),
+        "search_recordings" => ipc::now(search_recordings(&call)),
+        "set_retex_auto_refresh" => ipc::now(set_retex_auto_refresh(&call)),
+        "set_settings" => ipc::later(call, set_settings),
+        "set_shortcut_settings" => ipc::now(set_shortcut_settings(&call)),
+        "set_theme_material" => ipc::now(set_theme_material(&call)),
+        "set_update_preferences" => ipc::now(set_update_preferences(&call)),
+        "show_indicator" => ipc::now(show_indicator(&call)),
+        "skip_update_version" => ipc::now(skip_update_version(&call)),
+        "start_download" => ipc::later(call, start_download),
+        "start_key_combination_hotkey" => ipc::now(start_key_combination_hotkey(&call)),
+        "start_lecture" => ipc::later(call, start_lecture),
+        "start_meeting" => ipc::later(call, start_meeting),
+        "start_recording" => ipc::later(call, start_recording),
+        "stop_key_combination_hotkey" => ipc::now(stop_key_combination_hotkey(&call)),
+        "stop_meeting" => ipc::later(call, stop_meeting),
+        "stop_modifier_hotkey" => ipc::now(stop_modifier_hotkey(&call)),
+        "stop_recording" => ipc::later(call, stop_recording),
+        "transcribe_file" => ipc::later(call, transcribe_file),
+        "update_recording" => ipc::now(update_recording(&call)),
+        "voice_generation_delete" => ipc::later(call, voice_generation_delete),
+        "voice_generations_delete_all" => ipc::later(call, voice_generations_delete_all),
+        "voice_generations_list" => ipc::later(call, voice_generations_list),
+        "vs_corpus_candidates" => ipc::later(call, vs_corpus_candidates),
+        "vs_create_voice" => ipc::later(call, vs_create_voice),
+        "vs_delete_voice" => ipc::later(call, vs_delete_voice),
+        "vs_list_voices" => ipc::later(call, vs_list_voices),
+        "vs_read_audio" => ipc::later(call, vs_read_audio),
+        "vs_rename_voice" => ipc::later(call, vs_rename_voice),
+        "vs_speak" => ipc::later(call, vs_speak),
+        "vs_tts_status" => ipc::later(call, vs_tts_status),
+        _ => format!("!Command {} not found", call.command),
+    }
+}
+
+pub fn activate_distribution_access(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::pro_api::distribution::activate_distribution_access(desktop::handle(), ipc::arg(call, "accessKey")?)) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn bootstrap_distribution_access(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::pro_api::distribution::bootstrap_distribution_access(desktop::handle())) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn bridge_version(call: &Call) -> Result<String, String> {
+    ipc::json(crate::commands::bridge_version())
+}
+
+pub fn cancel_download(call: &Call) -> Result<String, String> {
+    match crate::commands::cancel_download(desktop::handle().state(), ipc::arg(call, "id")?) {
+        Ok(_) => Ok("null".to_string()),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn check_for_update(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::commands::check_for_update(desktop::handle(), ipc::optional(call, "trigger")?)) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn choose_retex_vaults(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::pro_api::retex::choose_retex_vaults(desktop::handle().state())) {
+        Ok(_) => Ok("null".to_string()),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn claim_update_notice(call: &Call) -> Result<String, String> {
+    match crate::commands::claim_update_notice(desktop::handle().state(), ipc::arg(call, "version")?) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn copy_to_clipboard(call: &Call) -> Result<String, String> {
+    match crate::commands::copy_to_clipboard(desktop::handle().state(), ipc::arg(call, "text")?) {
+        Ok(_) => Ok("null".to_string()),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn delete_all_recordings(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::commands::delete_all_recordings(desktop::handle().state())) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn delete_recording(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::commands::delete_recording(desktop::handle().state(), ipc::arg(call, "id")?)) {
+        Ok(_) => Ok("null".to_string()),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn dictionary_skill_info(call: &Call) -> Result<String, String> {
+    ipc::json(crate::commands::dictionary_skill_info(desktop::handle()))
+}
+
+pub fn distribution_access_status(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::pro_api::distribution::distribution_access_status(desktop::handle())) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn export_recording(call: &Call) -> Result<String, String> {
+    match crate::commands::export_recording(desktop::handle().state(), ipc::arg(call, "id")?, ipc::arg(call, "destination")?) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn forward_voice_trigger(call: &Call) -> Result<String, String> {
+    ipc::json(crate::commands::forward_voice_trigger(ipc::arg(call, "combo")?, ipc::arg(call, "action")?))
+}
+
+pub fn frontmost_app(call: &Call) -> Result<String, String> {
+    ipc::json(crate::commands::frontmost_app())
+}
+
+pub fn get_app_info(call: &Call) -> Result<String, String> {
+    ipc::json(crate::commands::get_app_info())
+}
+
+pub fn get_app_status(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::commands::get_app_status(desktop::handle().state())) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn get_audio_devices(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::commands::get_audio_devices(desktop::handle().state())) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn get_audio_input_config(call: &Call) -> Result<String, String> {
+    match crate::commands::get_audio_input_config(desktop::handle().state()) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn get_caret_position(call: &Call) -> Result<String, String> {
+    ipc::json(crate::commands::get_caret_position())
+}
+
+pub fn get_download_progress(call: &Call) -> Result<String, String> {
+    match crate::commands::get_download_progress(desktop::handle().state(), ipc::arg(call, "id")?) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn get_downloads(call: &Call) -> Result<String, String> {
+    match crate::commands::get_downloads(desktop::handle().state()) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn get_input_level(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::commands::get_input_level(desktop::handle().state())) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn get_legacy_migration_notice(call: &Call) -> Result<String, String> {
+    match crate::commands::get_legacy_migration_notice(desktop::handle().state()) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn get_model_catalog(call: &Call) -> Result<String, String> {
+    match crate::commands::get_model_catalog(desktop::handle().state()) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn get_model_progress(call: &Call) -> Result<String, String> {
+    match crate::commands::get_model_progress(desktop::handle().state(), ipc::arg(call, "modelId")?) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn get_pending_meeting_detection(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::pro_api::meeting::get_pending_meeting_detection(desktop::handle().state())) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn get_permission_status(call: &Call) -> Result<String, String> {
+    ipc::json(crate::commands::get_permission_status())
+}
+
+pub fn get_pro_status(call: &Call) -> Result<String, String> {
+    ipc::json(crate::pro_api::get_pro_status())
+}
+
+pub fn get_recording(call: &Call) -> Result<String, String> {
+    match crate::commands::get_recording(desktop::handle().state(), ipc::arg(call, "id")?) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn get_settings(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::commands::get_settings(desktop::handle().state())) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn get_shortcut_settings(call: &Call) -> Result<String, String> {
+    match crate::commands::get_shortcut_settings(desktop::handle().state()) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn get_transcription_status(call: &Call) -> Result<String, String> {
+    match crate::commands::get_transcription_status() {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn get_update_check_status(call: &Call) -> Result<String, String> {
+    match crate::commands::get_update_check_status(desktop::handle()) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn get_update_preferences(call: &Call) -> Result<String, String> {
+    match crate::commands::get_update_preferences(desktop::handle().state()) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn hide_indicator(call: &Call) -> Result<String, String> {
+    ipc::json(crate::commands::hide_indicator(desktop::handle().state()))
+}
+
+pub fn import_file(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::commands::import_file(desktop::handle().state(), ipc::arg(call, "path")?)) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn import_url(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::commands::import_url(desktop::handle().state(), ipc::arg(call, "url")?)) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn install_update(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::commands::install_update(desktop::handle(), ipc::arg(call, "info")?)) {
+        Ok(_) => Ok("null".to_string()),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn is_model_downloaded(call: &Call) -> Result<String, String> {
+    match crate::commands::is_model_downloaded(desktop::handle().state(), ipc::arg(call, "modelId")?) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn list_recordings(call: &Call) -> Result<String, String> {
+    match crate::commands::list_recordings(desktop::handle().state()) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn open_permission_settings(call: &Call) -> Result<String, String> {
+    match crate::commands::open_permission_settings(ipc::arg(call, "kind")?) {
+        Ok(_) => Ok("null".to_string()),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn prepare_model(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::commands::prepare_model(desktop::handle().state(), ipc::arg(call, "modelId")?)) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn register_device_license(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::pro_api::distribution::register_device_license(desktop::handle())) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn request_permission(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::commands::request_permission(ipc::arg(call, "kind")?)) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn respond_meeting_detection(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::pro_api::meeting::respond_meeting_detection(desktop::handle().state(), ipc::arg(call, "detectionId")?, ipc::arg(call, "decision")?)) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn retry_transcription(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::commands::retry_transcription(desktop::handle().state(), ipc::arg(call, "id")?)) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn reveal_dictionary_skill(call: &Call) -> Result<String, String> {
+    match crate::commands::reveal_dictionary_skill(desktop::handle()) {
+        Ok(_) => Ok("null".to_string()),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn revoke_retex_vault(call: &Call) -> Result<String, String> {
+    match crate::commands::revoke_retex_vault(desktop::handle().state(), ipc::arg(call, "path")?) {
+        Ok(_) => Ok("null".to_string()),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn scan_retex_dictionary(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::pro_api::retex::scan_retex_dictionary(desktop::handle().state())) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn search_recordings(call: &Call) -> Result<String, String> {
+    match crate::commands::search_recordings(desktop::handle().state(), ipc::arg(call, "query")?) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn set_retex_auto_refresh(call: &Call) -> Result<String, String> {
+    match crate::commands::set_retex_auto_refresh(desktop::handle().state(), ipc::arg(call, "enabled")?) {
+        Ok(_) => Ok("null".to_string()),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn set_settings(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::commands::set_settings(desktop::handle().state(), ipc::arg(call, "config")?)) {
+        Ok(_) => Ok("null".to_string()),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn set_shortcut_settings(call: &Call) -> Result<String, String> {
+    match crate::commands::set_shortcut_settings(desktop::handle().state(), ipc::arg(call, "settings")?) {
+        Ok(_) => Ok("null".to_string()),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn set_theme_material(call: &Call) -> Result<String, String> {
+    match crate::commands::set_theme_material(desktop::handle(), ipc::arg(call, "theme")?) {
+        Ok(_) => Ok("null".to_string()),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn set_update_preferences(call: &Call) -> Result<String, String> {
+    match crate::commands::set_update_preferences(desktop::handle().state(), ipc::arg(call, "preferences")?) {
+        Ok(_) => Ok("null".to_string()),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn show_indicator(call: &Call) -> Result<String, String> {
+    ipc::json(crate::commands::show_indicator(desktop::handle().state(), ipc::arg(call, "x")?, ipc::arg(call, "y")?))
+}
+
+pub fn skip_update_version(call: &Call) -> Result<String, String> {
+    match crate::commands::skip_update_version(desktop::handle().state(), ipc::arg(call, "version")?) {
+        Ok(_) => Ok("null".to_string()),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn start_download(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::commands::start_download(desktop::handle().state(), ipc::arg(call, "request")?)) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn start_key_combination_hotkey(call: &Call) -> Result<String, String> {
+    ipc::json(crate::commands::start_key_combination_hotkey(ipc::arg(call, "combo")?, ipc::arg(call, "holdToRecord")?))
+}
+
+pub fn start_lecture(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::pro_api::meeting::start_lecture(desktop::handle().state())) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn start_meeting(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::pro_api::meeting::start_meeting(desktop::handle().state())) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn start_recording(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::commands::start_recording(desktop::handle().state())) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn stop_key_combination_hotkey(call: &Call) -> Result<String, String> {
+    ipc::json(crate::commands::stop_key_combination_hotkey())
+}
+
+pub fn stop_meeting(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::pro_api::meeting::stop_meeting(desktop::handle().state())) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn stop_modifier_hotkey(call: &Call) -> Result<String, String> {
+    ipc::json(crate::commands::stop_modifier_hotkey())
+}
+
+pub fn stop_recording(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::commands::stop_recording(desktop::handle().state())) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn transcribe_file(call: &Call) -> Result<String, String> {
+    ipc::json(crate::commands::transcribe_file(desktop::handle().state(), ipc::arg(call, "path")?))
+}
+
+pub fn update_recording(call: &Call) -> Result<String, String> {
+    match crate::commands::update_recording(desktop::handle().state(), ipc::arg(call, "row")?) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn voice_generation_delete(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::pro_api::voice_studio::voice_generation_delete(desktop::WebviewWindow::new(&call.window), desktop::handle().state(), ipc::arg(call, "pathOrId")?)) {
+        Ok(_) => Ok("null".to_string()),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn voice_generations_delete_all(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::pro_api::voice_studio::voice_generations_delete_all(desktop::WebviewWindow::new(&call.window), desktop::handle().state())) {
+        Ok(_) => Ok("null".to_string()),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn voice_generations_list(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::pro_api::voice_studio::voice_generations_list(desktop::WebviewWindow::new(&call.window), desktop::handle().state())) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn vs_corpus_candidates(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::pro_api::voice_studio::vs_corpus_candidates(desktop::WebviewWindow::new(&call.window), desktop::handle().state())) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn vs_create_voice(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::pro_api::voice_studio::vs_create_voice(desktop::WebviewWindow::new(&call.window), desktop::handle().state(), ipc::arg(call, "name")?, ipc::optional(call, "recordingIds")?, ipc::optional(call, "importPath")?, ipc::arg(call, "language")?)) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn vs_delete_voice(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::pro_api::voice_studio::vs_delete_voice(desktop::WebviewWindow::new(&call.window), desktop::handle().state(), ipc::arg(call, "id")?)) {
+        Ok(_) => Ok("null".to_string()),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn vs_list_voices(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::pro_api::voice_studio::vs_list_voices(desktop::WebviewWindow::new(&call.window), desktop::handle().state())) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn vs_read_audio(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::pro_api::voice_studio::vs_read_audio(desktop::WebviewWindow::new(&call.window), desktop::handle().state(), ipc::arg(call, "path")?)) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn vs_rename_voice(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::pro_api::voice_studio::vs_rename_voice(desktop::WebviewWindow::new(&call.window), desktop::handle().state(), ipc::arg(call, "id")?, ipc::arg(call, "name")?)) {
+        Ok(_) => Ok("null".to_string()),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn vs_speak(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::pro_api::voice_studio::vs_speak(desktop::WebviewWindow::new(&call.window), desktop::handle().state(), ipc::optional(call, "voiceId")?, ipc::optional(call, "builtin")?, ipc::arg(call, "text")?, ipc::arg(call, "language")?, ipc::arg(call, "useInt8")?)) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}
+
+pub fn vs_tts_status(call: &Call) -> Result<String, String> {
+    match desktop::async_runtime::block_on(crate::pro_api::voice_studio::vs_tts_status(desktop::WebviewWindow::new(&call.window), desktop::handle().state())) {
+        Ok(value) => ipc::json(value),
+        Err(error) => Err(ipc::error(error)),
+    }
+}

@@ -1,0 +1,128 @@
+// The functions below `// copied` are UltraTerm's, line for line. Only what stands above them is new: the
+// `use` lines.
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior};
+use std::collections::HashSet;
+use std::path::Path;
+use std::time::Duration;
+
+// copied: telemetry.rs
+fn add_column_if_missing(connection: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    match connection.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column};")) {
+        Ok(()) => Ok(true),
+        Err(rusqlite::Error::SqliteFailure(_, Some(message))) if message.contains("duplicate column name") => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+fn is_busy_or_locked(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(failure, _)
+            if matches!(failure.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+fn journal_mode_is_wal(connection: &Connection) -> bool {
+    connection
+        .query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
+        .is_ok_and(|mode| mode.eq_ignore_ascii_case("wal"))
+}
+// copied: telemetry/ultrabot_source.rs
+fn table_exists(db: &Connection, name: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [name],
+        |row| row.get(0),
+    )
+}
+fn columns(db: &Connection, table: &str) -> rusqlite::Result<HashSet<String>> {
+    let mut statement = db.prepare(&format!("PRAGMA table_info({table})"))?;
+    let result = statement.query_map([], |row| row.get::<_, String>(1))?.collect();
+    result
+}
+// copied: quiet_hours.rs
+fn normalize_numeric_ts(val: f64) -> Option<i64> {
+    if !val.is_finite() || val <= 0.0 {
+        return None;
+    }
+    let secs = if val > 1e12 { val / 1000.0 } else { val };
+    Some(secs as i64)
+}
+fn parse_sqlite_ts(value: rusqlite::types::Value) -> Option<i64> {
+    match value {
+        rusqlite::types::Value::Integer(i) => normalize_numeric_ts(i as f64),
+        rusqlite::types::Value::Real(f) => normalize_numeric_ts(f),
+        rusqlite::types::Value::Text(s) => s.parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+struct HistoryEntry { id: i64, prompt: String, created_at: i64, cwd: Option<String>, session_id: Option<String>, truncated: bool }
+
+// copied: history.rs
+fn map_history_row(row: &Row<'_>) -> rusqlite::Result<HistoryEntry> {
+    Ok(HistoryEntry {
+        id: row.get(0)?,
+        prompt: row.get(1)?,
+        created_at: row.get(2)?,
+        cwd: row.get(3)?,
+        session_id: row.get(4)?,
+        truncated: row.get::<_, i64>(5)? != 0,
+    })
+}
+
+#[test]
+fn copied_functions_run() {
+    let connection = Connection::open_in_memory().unwrap();
+    connection.execute_batch("CREATE TABLE h (id INTEGER, prompt TEXT, created_at INTEGER, cwd TEXT, session_id TEXT, truncated INTEGER)").unwrap();
+    assert!(add_column_if_missing(&connection, "h", "extra TEXT").unwrap());
+    assert!(!add_column_if_missing(&connection, "h", "extra TEXT").unwrap());
+    assert!(add_column_if_missing(&connection, "nope", "extra TEXT").is_err());
+    assert!(table_exists(&connection, "h").unwrap());
+    assert!(!table_exists(&connection, "nope").unwrap());
+    assert_eq!(columns(&connection, "h").unwrap().len(), 7);
+    assert!(!journal_mode_is_wal(&connection));
+    assert_eq!(connection.execute("INSERT INTO h (id, prompt, created_at, cwd, session_id, truncated) VALUES (?1, ?2, ?3, ?4, NULL, 1)", params![7_i64, "p", 100_i64, Some("/w")]).unwrap(), 1);
+    let mut statement = connection.prepare("SELECT id, prompt, created_at, cwd, session_id, truncated FROM h").unwrap();
+    let rows = statement.query_map([], |r| map_history_row(r)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, 7);
+    assert_eq!(rows[0].cwd.as_deref(), Some("/w"));
+    assert!(rows[0].session_id.is_none());
+    assert!(rows[0].truncated);
+    assert_eq!(parse_sqlite_ts(rusqlite::types::Value::Integer(1700000000000)), Some(1700000000));
+}
+
+fn reserve(db: &mut Connection, key: &str) -> Result<Option<String>, String> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|_| "busy".to_string())?;
+    let cached: Option<(String, bool)> = tx.query_row(
+        "SELECT text, mirror FROM requests WHERE id = ?1", [key],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional().map_err(|_| "Cannot read chat request journal".to_string())?;
+    if let Some((before, _mirror)) = cached {
+        return Ok(Some(before));
+    }
+    tx.execute("INSERT INTO requests VALUES (?1, ?2, ?3)", params![key, "first", true])
+        .map_err(|_| "Cannot reserve chat request".to_string())?;
+    tx.commit().map_err(|_| "Cannot commit chat request".to_string())?;
+    drop(db);
+    Ok(None)
+}
+
+#[test]
+fn a_file_database_opened_twice() {
+    let path = std::env::temp_dir().join(format!("rusqlite-shapes-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut db = Connection::open(&path).unwrap();
+    db.busy_timeout(Duration::from_secs(2)).unwrap();
+    db.execute_batch("CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, text TEXT NOT NULL, mirror INTEGER NOT NULL)").unwrap();
+    assert!(reserve(&mut db, "a").unwrap().is_none());
+    assert_eq!(reserve(&mut db, "a").unwrap().unwrap(), "first".to_string());
+    assert!(db.path().unwrap().ends_with(".db"));
+    let other = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).unwrap();
+    let n: i64 = other.query_row("SELECT COUNT(*) FROM requests", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 1);
+    match other.execute("DELETE FROM requests", []) {
+        Err(rusqlite::Error::SqliteFailure(failure, _)) => assert!(matches!(failure.code, rusqlite::ErrorCode::ReadOnly)),
+        _ => panic!("a read-only connection wrote"),
+    }
+    let _ = std::fs::remove_file(&path);
+}

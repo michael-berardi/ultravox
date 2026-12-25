@@ -1,0 +1,122 @@
+extern "C" {
+    #[axiom]
+    fn clk_sodium_ed25519_public(seed: &Vec<u8>, out: &mut Vec<u8>);
+    #[axiom]
+    fn clk_sodium_ed25519_sign(seed: &Vec<u8>, message: &Vec<u8>, out: &mut Vec<u8>);
+    #[axiom]
+    fn clk_sodium_ed25519_verify(public_key: &Vec<u8>, message: &Vec<u8>, signature: &Vec<u8>) -> bool;
+    #[axiom]
+    fn clk_sodium_x25519_public(secret: &Vec<u8>, out: &mut Vec<u8>);
+    #[axiom]
+    fn clk_sodium_x25519(secret: &Vec<u8>, peer: &Vec<u8>, out: &mut Vec<u8>) -> i32;
+    #[axiom]
+    fn clk_sodium_seal(key: &Vec<u8>, nonce: &Vec<u8>, aad: &Vec<u8>, plaintext: &Vec<u8>, out: &mut Vec<u8>);
+    #[axiom]
+    fn clk_sodium_open(key: &Vec<u8>, nonce: &Vec<u8>, aad: &Vec<u8>, sealed: &Vec<u8>, out: &mut Vec<u8>) -> i32;
+    #[axiom]
+    fn clk_sodium_wipe(secret: &mut Vec<u8>);
+}
+
+/// The 32-byte public key of a 32-byte seed (the private key of RFC 8032).
+pub fn ed25519_public_key(seed: &Vec<u8>) -> Result<Vec<u8>, String> {
+    if seed.len() != 32 {
+        return Err("ed25519_public_key: the seed must have 32 bytes".to_string());
+    }
+    let mut out: Vec<u8> = Vec::new();
+    unsafe {
+        clk_sodium_ed25519_public(seed, &mut out)
+    };
+    Ok(out)
+}
+
+/// The 64-byte signature of `message` under a 32-byte seed. The same input gives the same signature.
+pub fn ed25519_sign(seed: &Vec<u8>, message: &Vec<u8>) -> Result<Vec<u8>, String> {
+    if seed.len() != 32 {
+        return Err("ed25519_sign: the seed must have 32 bytes".to_string());
+    }
+    let mut out: Vec<u8> = Vec::new();
+    unsafe {
+        clk_sodium_ed25519_sign(seed, message, &mut out)
+    };
+    Ok(out)
+}
+
+/// Strict verification: keys and R of small order, an S of the group order or above and encodings that
+/// are not canonical are refused, as is a key or signature of the wrong length.
+pub fn ed25519_verify(public_key: &Vec<u8>, message: &Vec<u8>, signature: &Vec<u8>) -> bool {
+    if public_key.len() != 32 || signature.len() != 64 {
+        return false;
+    }
+    unsafe {
+        clk_sodium_ed25519_verify(public_key, message, signature)
+    }
+}
+
+/// The public key of 32 secret bytes. Take the secret from a secure random source.
+pub fn x25519_public_key(secret: &Vec<u8>) -> Result<Vec<u8>, String> {
+    if secret.len() != 32 {
+        return Err("x25519_public_key: the secret must have 32 bytes".to_string());
+    }
+    let mut out: Vec<u8> = Vec::new();
+    unsafe {
+        clk_sodium_x25519_public(secret, &mut out)
+    };
+    Ok(out)
+}
+
+/// The 32 bytes both sides share. A peer key that would give all zeros is refused. Do not use the result
+/// as a key as it is: put it through HKDF first.
+pub fn x25519(secret: &Vec<u8>, peer_public_key: &Vec<u8>) -> Result<Vec<u8>, String> {
+    if secret.len() != 32 || peer_public_key.len() != 32 {
+        return Err("x25519: the secret and the peer's key must have 32 bytes".to_string());
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let code = unsafe {
+        clk_sodium_x25519(secret, peer_public_key, &mut out)
+    };
+    if code != 0 {
+        return Err("x25519: the peer's key has small order".to_string());
+    }
+    Ok(out)
+}
+
+/// ChaCha20-Poly1305 (RFC 8439): the ciphertext with its 16-byte tag at the end.
+/// A nonce must never be used twice with one key.
+pub fn chacha20poly1305_seal(key: &Vec<u8>, nonce: &Vec<u8>, aad: &Vec<u8>, plaintext: &Vec<u8>) -> Result<Vec<u8>, String> {
+    if key.len() != 32 || nonce.len() != 12 {
+        return Err("chacha20poly1305_seal: the key must have 32 bytes and the nonce 12".to_string());
+    }
+    let mut out: Vec<u8> = Vec::new();
+    unsafe {
+        clk_sodium_seal(key, nonce, aad, plaintext, &mut out)
+    };
+    Ok(out)
+}
+
+/// The plaintext, only if the tag fits the key, nonce, `aad` and ciphertext.
+pub fn chacha20poly1305_open(key: &Vec<u8>, nonce: &Vec<u8>, aad: &Vec<u8>, sealed: &Vec<u8>) -> Result<Vec<u8>, String> {
+    if key.len() != 32 || nonce.len() != 12 {
+        return Err("chacha20poly1305_open: the key must have 32 bytes and the nonce 12".to_string());
+    }
+    if sealed.len() < 16 {
+        return Err("chacha20poly1305_open: shorter than the 16-byte tag".to_string());
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let code = unsafe {
+        clk_sodium_open(key, nonce, aad, sealed, &mut out)
+    };
+    if code != 0 {
+        return Err("chacha20poly1305_open: the data was changed, or the key, nonce or aad is wrong".to_string());
+    }
+    Ok(out)
+}
+
+/// Overwrites a secret with zeros, all of its reserved memory. Call it before the value goes out of use.
+pub fn wipe(secret: &mut Vec<u8>) {
+    unsafe {
+        clk_sodium_wipe(secret)
+    };
+}
+
+#[cfg(test)]
+mod tests;

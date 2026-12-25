@@ -1,4 +1,4 @@
-import { open as openExternal } from "@tauri-apps/plugin-shell";
+import { openExternal } from "./platform";
 
 /** Store page for the optional UltraVox Pro license. */
 export const PRO_STORE_URL = "https://paretocybernetics.com/software/?product=ultravox";

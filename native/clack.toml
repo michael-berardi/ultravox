@@ -1,0 +1,9 @@
+[package]
+name = "uvnative"
+version = "0.1.0"
+description = "UltraVox: microphone recording, media decoding and the Phonon-2 speech engine, in C on the system's frameworks."
+
+[build]
+macos_c_sources = ["c/pcm.c", "c/decode.c", "c/ogg.c", "c/mkv.c", "c/vorbis.c", "c/mel.c", "c/phonon.c", "c/unpack.c", "c/recorder.c", "c/coreaudio.m", "c/clack.c"]
+macos_frameworks = ["AudioToolbox", "CoreAudio", "CoreFoundation", "Foundation"]
+c_flags = ["-Iinclude", "-Ivendor/libogg/include", "-Ivendor/libvorbis/include", "-Ivendor/libvorbis/lib", "-Ivendor/nestegg/include", "-O2"]

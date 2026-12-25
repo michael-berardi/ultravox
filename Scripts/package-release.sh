@@ -3,17 +3,14 @@
 # linked in; Pro features stay locked without a valid entitlement) and stages
 # the release assets for the current platform as the UltraVox-<platform>
 # family, plus compatibility copies for pre-unification updater generations.
-# Run natively on each supported host:
-#   macOS arm64  : ./Scripts/package-release.sh
-#   linux x86_64 : ./Scripts/package-release.sh   (requires webkit2gtk)
-#   Windows      : run inside Git Bash/MSYS2; NSIS comes from tauri.conf
+# Runs on macOS arm64 only.
 set -euo pipefail
 # Installed apps must be readable by every user (a 077 umask once shipped a root-only 0700 bundle).
 umask 022
 # Package tooling must not phone home.
 export DO_NOT_TRACK=1 HOMEBREW_NO_ANALYTICS=1
 
-export PATH="${HOME}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:${PATH}"
+export PATH="/opt/homebrew/bin:/usr/local/bin:${PATH}"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PRODUCT="UltraVox"
@@ -58,79 +55,23 @@ copy_compat() {
 PLATFORM="macos-${ARCH}"
 PAYLOAD_NAME="UltraVox-${PLATFORM}"
 ARCHIVE_NAME="${PAYLOAD_NAME}.zip"
-APP_PATH="${APP_PATH:-${ROOT_DIR}/target/release/bundle/macos/${PRODUCT}.app}"
-CLI_PATH="${CLI_PATH:-${ROOT_DIR}/target/release/ultravox-control}"
+APP_PATH="${APP_PATH:-${ROOT_DIR}/build/${PRODUCT}.app}"
+CLI_PATH="${CLI_PATH:-${ROOT_DIR}/build/ultravox-control}"
 BUILD_QUEUE="${BUILD_QUEUE:-}"
 ALLOW_ADHOC="${ALLOW_ADHOC:-0}"
-
-if [[ "$(uname -s)" != "Darwin" ]]; then
-  case "$(uname -s)" in
-    Linux)
-      [[ "$(uname -m)" == "x86_64" ]] || {
-        echo "UltraVox currently supports x86_64 Linux." >&2
-        exit 1
-      }
-      PLATFORM="linux-x86_64"
-      ;;
-    MINGW*|MSYS*|CYGWIN*)
-      [[ "$(uname -m)" == "x86_64" ]] || {
-        echo "UltraVox currently supports x86_64 Windows." >&2
-        exit 1
-      }
-      PLATFORM="windows-x86_64"
-      ;;
-    *)
-      echo "Unsupported release host: $(uname -s)" >&2
-      exit 1
-      ;;
-  esac
-  PREFIX="UltraVox-${PLATFORM}"
-  echo "==> Building UltraVox ${VERSION} (${PLATFORM})"
-  cd "${ROOT_DIR}/apps/desktop"
-  pnpm install --frozen-lockfile
-  pnpm exec tauri build -- --no-default-features --features custom-protocol,ultravox-pro
-  cargo build --release --no-default-features \
-    --features cli,custom-protocol,ultravox-pro --bin ultravox-control
-  mkdir -p "$OUTPUT_DIR"
-  rm -f "${OUTPUT_DIR}/${PREFIX}".* "${OUTPUT_DIR}/UltraVox-Light-${PLATFORM}".* \
-    "${OUTPUT_DIR}/UltraVox-Pro-${PLATFORM}".*
-  shopt -s nullglob
-  if [[ "$PLATFORM" == "linux-x86_64" ]]; then
-    APPIMAGES=("${ROOT_DIR}"/target/release/bundle/appimage/*.AppImage)
-    [[ "${#APPIMAGES[@]}" == "1" ]] || {
-      echo "Expected exactly one AppImage build output." >&2
-      exit 1
-    }
-    cp -f "${APPIMAGES[0]}" "${OUTPUT_DIR}/${PREFIX}.AppImage"
-    chmod 0755 "${OUTPUT_DIR}/${PREFIX}.AppImage"
-    ( cd "$OUTPUT_DIR" && sha256sum "${PREFIX}.AppImage" > "${PREFIX}.AppImage.sha256" )
-    copy_compat "${OUTPUT_DIR}/${PREFIX}.AppImage"
-  else
-    INSTALLERS=("${ROOT_DIR}"/target/release/bundle/nsis/*-setup.exe)
-    [[ "${#INSTALLERS[@]}" == "1" ]] || {
-      echo "Expected exactly one NSIS setup executable." >&2
-      exit 1
-    }
-    cp -f "${INSTALLERS[0]}" "${OUTPUT_DIR}/${PREFIX}-setup.exe"
-    ( cd "$OUTPUT_DIR" && sha256sum "${PREFIX}-setup.exe" > "${PREFIX}-setup.exe.sha256" )
-    copy_compat "${OUTPUT_DIR}/${PREFIX}-setup.exe"
-  fi
-  printf 'Release assets staged in %s\n' "$OUTPUT_DIR"
-  exit 0
-fi
 
 # PKG_SIGNING=app-only stages the Developer-ID zip without the installer
 # package, installer identity, or notarization (owner-directed local builds).
 PKG_SIGNING="${PKG_SIGNING:-full}"
-BUILD_FEATURES="custom-protocol,ultravox-pro"
+BUILD_FLAGS=(--release)
 case "${ULTRAVOX_LOCAL_QA_BUILD:-0}" in
   0) ;;
   1)
     [[ "$PKG_SIGNING" == "app-only" && "$OUTPUT_DIR" != "$ROOT_DIR/release" ]] || {
-      echo 'Private renderer diagnostics require app-only signing and a separate private output directory.' >&2
+      echo 'A private test build requires app-only signing and a separate private output directory.' >&2
       exit 1
     }
-    BUILD_FEATURES="$BUILD_FEATURES,local-qa"
+    BUILD_FLAGS+=(--local-qa)
     ;;
   *) echo 'ULTRAVOX_LOCAL_QA_BUILD must be 0 or 1.' >&2; exit 1 ;;
 esac
@@ -171,10 +112,9 @@ const [root, expected] = process.argv.slice(2);
 const read = (rel) => path.join(root, rel);
 const pkgRoot = JSON.parse(fs.readFileSync(read("package.json"), "utf8")).version;
 const pkgDesktop = JSON.parse(fs.readFileSync(read("apps/desktop/package.json"), "utf8")).version;
-const tauri = JSON.parse(fs.readFileSync(read("apps/desktop/src-tauri/tauri.conf.json"), "utf8")).version;
-const cargo = fs.readFileSync(read("apps/desktop/src-tauri/Cargo.toml"), "utf8")
-  .match(/^\[package\]\nname = "ultravox"\nversion = "([^"]+)"/m)?.[1];
-const versions = { "package.json": pkgRoot, "apps/desktop/package.json": pkgDesktop, "tauri.conf.json": tauri, "Cargo.toml": cargo };
+const packageVersion = (rel) => fs.readFileSync(read(rel), "utf8").match(/^\[(?:package|app)\]\nname = "[^"]+"\nversion = "([^"]+)"/m)?.[1];
+const versions = { "package.json": pkgRoot, "apps/desktop/package.json": pkgDesktop };
+for (const rel of ["clack/app/bezel.toml", "clack/app/clack.toml", "clack/control/clack.toml", "clack/core/clack.toml", "clack/bridge/clack.toml"]) versions[rel] = packageVersion(rel);
 const mismatched = Object.entries(versions).filter(([, v]) => v !== expected);
 if (mismatched.length > 0) {
   console.error(`Version drift: expected ${expected} everywhere, but ${mismatched.map(([f, v]) => `${f}=${v}`).join(", ")}.`);
@@ -183,11 +123,14 @@ if (mismatched.length > 0) {
 NODE
 
 if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
-  run_heavy env CI=false pnpm --filter ultravox-desktop tauri build --bundles app -- \
-    --no-default-features --features "$BUILD_FEATURES"
-  run_heavy cargo build --release -p ultravox --no-default-features \
-    --features "cli,$BUILD_FEATURES" --bin ultravox-control
-
+  [[ -d "${ROOT_DIR}/clack/app/src/pro" ]] || {
+    echo "The official build needs the Pro module, which the public source does not have." >&2
+    exit 1
+  }
+  run_heavy pnpm --filter ultravox-desktop build
+  # The certificate comes later, for the finished app.
+  run_heavy env -u BEZEL_SIGN_IDENTITY python3 -I clack/tools/build.py "${BUILD_FLAGS[@]}" -o "$APP_PATH"
+  install -m 0755 "$APP_PATH/Contents/MacOS/ultravox-control" "$CLI_PATH"
 fi
 if [[ ! -d "$APP_PATH" || ! -x "$CLI_PATH" ]]; then
   echo "Missing UltraVox.app or ultravox-control release binary." >&2
@@ -218,12 +161,12 @@ if [[ "$SIGNED_RELEASE" == "1" ]]; then
   # produced from this exact signed bundle; re-signing after stapling would
   # drop the notarization ticket.
   codesign --force --deep --options runtime $local_ts \
-    --entitlements "${ROOT_DIR}/apps/desktop/src-tauri/Entitlements.plist" \
+    --entitlements "${ROOT_DIR}/apps/desktop/macos/Entitlements.plist" \
     --sign "$APPLE_SIGNING_IDENTITY" "$APP_PATH"
   codesign --force --options runtime $local_ts --sign "$APPLE_SIGNING_IDENTITY" "$CLI_PATH"
 else
   codesign --force --deep \
-    --entitlements "${ROOT_DIR}/apps/desktop/src-tauri/Entitlements.plist" \
+    --entitlements "${ROOT_DIR}/apps/desktop/macos/Entitlements.plist" \
     --sign - "$APP_PATH"
   codesign --force --sign - "$CLI_PATH"
 fi

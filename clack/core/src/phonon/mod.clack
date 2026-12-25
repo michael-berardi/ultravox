@@ -1,0 +1,76 @@
+//! Phonon-2: the English speech model (Fermion Research, CC-BY-4.0, derived from NVIDIA
+//! Parakeet TDT 0.6B v3). A 164 MB download that runs on the CPU on macOS (Apple silicon),
+//! Windows and Linux (x86-64). It replaces the previous English models (Parakeet v2 on macOS,
+//! Whisper `base.en` elsewhere); multilingual transcription is unchanged.
+//! The engine, its features and its windows are native/c/phonon.c and native/c/mel.c, with their tests in native/tests/test_speech.c.
+
+mod install;
+
+pub use install::{cleanup_superseded, install, install_progress, is_installed, MODEL_DIR_NAME};
+
+use std::path::Path;
+
+#[derive(Debug)]
+pub enum PhononError {
+    Unsupported(String),
+    Model(String),
+    Native(String),
+    Audio(String),
+    Download(String),
+    Cancelled,
+}
+impl std::fmt::Display for PhononError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported(field0) => write!(f, "Phonon-2 is not supported here: {field0}"),
+            Self::Model(field0) => write!(f, "Phonon-2 model problem: {field0}"),
+            Self::Native(field0) => write!(f, "Phonon-2 native engine: {field0}"),
+            Self::Audio(field0) => write!(f, "Phonon-2 audio: {field0}"),
+            Self::Download(field0) => write!(f, "Phonon-2 download: {field0}"),
+            Self::Cancelled => write!(f, "transcription cancelled"),
+        }
+    }
+}
+impl std::error::Error for PhononError {}
+
+/// What the native layer reports, as an error. Its text already has the words that Display adds.
+fn native_error(error: uvnative::Error) -> PhononError {
+    let rest = |start: &str| error.message.strip_prefix(start).unwrap_or(&error.message).to_string();
+    match error.code {
+        20 => PhononError::Unsupported(rest("Phonon-2 is not supported here: ")),
+        21 => PhononError::Model(rest("Phonon-2 model problem: ")),
+        22 => PhononError::Native(rest("Phonon-2 native engine: ")),
+        uvnative::CANCELLED => PhononError::Cancelled,
+        _ => PhononError::Audio(rest("Phonon-2 audio: ")),
+    }
+}
+
+/// Ask a running (or about-to-run) transcription for `recording_id` to stop at its next window.
+pub fn cancel(recording_id: &str) {
+    uvnative::speech_cancel(recording_id);
+}
+
+/// Load the engine now so the first dictation does not pay for it.
+pub fn prepare(models_dir: &Path) -> Result<(), PhononError> {
+    uvnative::speech_prepare(&models_dir.to_string_lossy()).map_err(|e| native_error(e))
+}
+
+/// Why `transcribe_file` returned no text for `wav`, in plain words, for error messages.
+pub fn explain_empty(wav: &Path) -> String {
+    uvnative::explain_empty(&wav.to_string_lossy())
+}
+
+/// Transcribe an audio file with Phonon-2. Media is normalized without changing the source.
+/// Long audio is cut into 25-35 s windows at pauses.
+pub fn transcribe_file(
+    models_dir: &Path,
+    wav: &Path,
+    recording_id: Option<&str>,
+) -> Result<String, PhononError> {
+    uvnative::transcribe(
+        &models_dir.to_string_lossy(),
+        &wav.to_string_lossy(),
+        recording_id.unwrap_or(""),
+    )
+    .map_err(|e| native_error(e))
+}

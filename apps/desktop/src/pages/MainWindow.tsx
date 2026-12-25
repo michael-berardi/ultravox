@@ -6,7 +6,7 @@ import { DropOverlay } from "../components/DropOverlay";
 import { RecordingSurround } from "../components/ReactiveMeter";
 import { useDelayedVisibility } from "../components/useDelayedVisibility";
 import { voicePhase } from "../components/voiceGlowLifecycle";
-import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { getCurrentWebview } from "../lib/platform";
 import type { AppStatus } from "../App";
 import { isProLockedError, proLockedMessage, type ProStatus } from "../lib/proStatus";
 import {
@@ -44,7 +44,7 @@ import {
   type ModelEntry,
 } from "../ipc";
 import { selectedModelId as resolveModelId } from "../lib/modelSelection";
-import type { UnlistenFn } from "@tauri-apps/api/event";
+import type { UnlistenFn } from "../lib/platform";
 
 interface MainWindowProps {
   status: AppStatus;
@@ -57,7 +57,7 @@ interface MainWindowProps {
 }
 
 
-// Keep in sync with IMPORTABLE_EXTENSIONS in src-tauri/src/commands.rs.
+// Keep in sync with IMPORTABLE_EXTENSIONS in clack/app/src/commands.clack.
 const IMPORTABLE_EXTENSIONS: Record<string, true> = {
   wav: true, wave: true, mp3: true, m4a: true, m4b: true, mp4: true, m4v: true, mov: true,
   aac: true, flac: true, ogg: true, oga: true, opus: true, webm: true, aif: true, aiff: true,

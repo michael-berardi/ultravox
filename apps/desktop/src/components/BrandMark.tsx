@@ -1,4 +1,4 @@
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getCurrentWindow } from "../lib/platform";
 import type { MouseEvent } from "react";
 
 import type { ProStatus } from "../ipc";

@@ -1,0 +1,280 @@
+extern "C" {
+    #[axiom]
+    fn clk_crypto_random(n: usize, out: &mut Vec<u8>) -> i32;
+    #[axiom]
+    fn clk_crypto_sha256(data: &Vec<u8>, out: &mut Vec<u8>);
+    #[axiom]
+    fn clk_crypto_hmac_sha256(key: &Vec<u8>, message: &Vec<u8>, out: &mut Vec<u8>);
+    #[axiom]
+    fn clk_crypto_hkdf_sha256_expand(prk: &Vec<u8>, info: &Vec<u8>, length: usize, out: &mut Vec<u8>) -> i32;
+    #[axiom]
+    fn clk_crypto_equal(a: &Vec<u8>, b: &Vec<u8>) -> bool;
+    #[axiom]
+    fn clk_crypto_wipe(secret: &mut Vec<u8>);
+}
+
+/// Bytes from the system's random source, for keys and nonces. At most 16 MiB.
+pub fn random_bytes(n: usize) -> Result<Vec<u8>, String> {
+    let mut out: Vec<u8> = Vec::new();
+    let code = unsafe {
+        clk_crypto_random(n, &mut out)
+    };
+    if code == 1 {
+        return Err(format!("random_bytes: {} bytes is more than 16 MiB", n));
+    }
+    if code != 0 {
+        return Err("random_bytes: the system's random source failed".to_string());
+    }
+    Ok(out)
+}
+
+pub fn sha256(data: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    unsafe {
+        clk_crypto_sha256(data, &mut out)
+    };
+    out
+}
+
+pub fn hmac_sha256(key: &Vec<u8>, message: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    unsafe {
+        clk_crypto_hmac_sha256(key, message, &mut out)
+    };
+    out
+}
+
+/// RFC 5869 extract: the pseudorandom key for `hkdf_sha256_expand`.
+pub fn hkdf_sha256_extract(salt: &Vec<u8>, secret: &Vec<u8>) -> Vec<u8> {
+    hmac_sha256(salt, secret)
+}
+
+/// RFC 5869 expand: `length` bytes (at most 8160) for the purpose named by `info`.
+pub fn hkdf_sha256_expand(prk: &Vec<u8>, info: &Vec<u8>, length: usize) -> Result<Vec<u8>, String> {
+    let mut out: Vec<u8> = Vec::new();
+    let code = unsafe {
+        clk_crypto_hkdf_sha256_expand(prk, info, length, &mut out)
+    };
+    if code != 0 {
+        return Err("hkdf_sha256_expand: the key must have at least 32 bytes and the length at most 8160".to_string());
+    }
+    Ok(out)
+}
+
+/// Compares secrets in a time that does not depend on where they differ. Different lengths are not equal.
+pub fn equal(a: &Vec<u8>, b: &Vec<u8>) -> bool {
+    unsafe {
+        clk_crypto_equal(a, b)
+    }
+}
+
+/// Overwrites a secret with zeros, all of its reserved memory. Call it before the value goes out of use.
+pub fn wipe(secret: &mut Vec<u8>) {
+    unsafe {
+        clk_crypto_wipe(secret)
+    };
+}
+
+fn symbol(n: u32) -> char {
+    if n < 26 {
+        (65 + n) as u8 as char
+    } else if n < 52 {
+        (97 + n - 26) as u8 as char
+    } else if n < 62 {
+        (48 + n - 52) as u8 as char
+    } else if n == 62 {
+        '-'
+    } else {
+        '_'
+    }
+}
+
+fn value(c: u8) -> Option<u32> {
+    if c >= 65 && c <= 90 {
+        Some(c as u32 - 65)
+    } else if c >= 97 && c <= 122 {
+        Some(c as u32 - 71)
+    } else if c >= 48 && c <= 57 {
+        Some(c as u32 + 4)
+    } else if c == 45 {
+        Some(62)
+    } else if c == 95 {
+        Some(63)
+    } else {
+        None
+    }
+}
+
+/// Base64 with the URL-safe alphabet and no `=` padding (RFC 4648 section 5).
+pub fn base64url_encode(data: &Vec<u8>) -> String {
+    let mut out = String::new();
+    let mut bits: u32 = 0;
+    let mut have: u32 = 0;
+    for byte in data.iter() {
+        bits = ((bits & 255) << 8) | (*byte as u32);
+        have += 8;
+        while have >= 6 {
+            have -= 6;
+            out.push(symbol((bits >> have) & 63));
+        }
+    }
+    if have > 0 {
+        out.push(symbol((bits << (6 - have)) & 63));
+    }
+    out
+}
+
+/// Reads only the one form `base64url_encode` writes: no padding, no spaces, no unused bits set.
+pub fn base64url_decode(text: &str) -> Result<Vec<u8>, String> {
+    let b = text.as_bytes();
+    if b.len() % 4 == 1 {
+        return Err("base64url_decode: impossible length".to_string());
+    }
+    // Room for all of it: a vector that grows leaves copies of a key behind that `wipe` cannot reach.
+    let mut out: Vec<u8> = Vec::with_capacity(b.len() / 4 * 3 + 2);
+    let mut bits: u32 = 0;
+    let mut have: u32 = 0;
+    let mut i: usize = 0;
+    while i < b.len() {
+        let Some(v) = value(b[i]) else {
+            wipe(&mut out);
+            return Err("base64url_decode: a character outside A-Z, a-z, 0-9, '-' and '_'".to_string());
+        };
+        bits = ((bits & 255) << 6) | v;
+        have += 6;
+        if have >= 8 {
+            have -= 8;
+            out.push(((bits >> have) & 255) as u8);
+        }
+        i += 1;
+    }
+    if (bits & ((1u32 << have) - 1)) != 0 {
+        wipe(&mut out);
+        return Err("base64url_decode: unused bits are set".to_string());
+    }
+    Ok(out)
+}
+
+fn hex(data: &Vec<u8>) -> String {
+    std::encoding::hex::encode(data)
+}
+
+fn text(s: &str) -> Vec<u8> {
+    s.bytes()
+}
+
+fn repeat(byte: u8, n: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        out.push(byte);
+        i += 1;
+    }
+    out
+}
+
+// `n` bytes counting up from `from`, over 255 back to 0: the input that the reference values were made from.
+fn counting(from: usize, n: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        out.push(((from + i) % 256) as u8);
+        i += 1;
+    }
+    out
+}
+
+#[test]
+fn sha256_fips_180() {
+    assert_eq!(hex(&sha256(&text(""))), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    assert_eq!(hex(&sha256(&text("abc"))), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    assert_eq!(hex(&sha256(&text("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    assert_eq!(hex(&sha256(&repeat(97, 1000000))), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+}
+
+#[test]
+fn hmac_sha256_rfc_4231() {
+    assert_eq!(hex(&hmac_sha256(&repeat(11, 20), &text("Hi There"))), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+    assert_eq!(hex(&hmac_sha256(&text("Jefe"), &text("what do ya want for nothing?"))), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+    assert_eq!(hex(&hmac_sha256(&repeat(170, 20), &repeat(221, 50))), "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe");
+    assert_eq!(hex(&hmac_sha256(&repeat(170, 131), &text("Test Using Larger Than Block-Size Key - Hash Key First"))), "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
+}
+
+#[test]
+fn hkdf_sha256_rfc_5869() {
+    let prk = hkdf_sha256_extract(&counting(0, 13), &repeat(11, 22));
+    assert_eq!(hex(&prk), "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5");
+    let okm = hkdf_sha256_expand(&prk, &counting(240, 10), 42).unwrap();
+    assert_eq!(hex(&okm), "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865");
+    let prk3 = hkdf_sha256_extract(&text(""), &repeat(11, 22));
+    let okm3 = hkdf_sha256_expand(&prk3, &text(""), 42).unwrap();
+    assert_eq!(hex(&okm3), "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8");
+    assert!(hkdf_sha256_expand(&prk, &text(""), 0).unwrap().is_empty());
+    assert_eq!(hkdf_sha256_expand(&prk, &text(""), 8160).unwrap().len(), 8160);
+    assert!(hkdf_sha256_expand(&prk, &text(""), 8161).is_err());
+    assert!(hkdf_sha256_expand(&text("short"), &text(""), 16).is_err());
+}
+
+// Base64 values made with base64 0.22.1. The HKDF code matched ring 0.17.14; these labels were computed with Python.
+#[test]
+fn same_values_as_the_rust_crates() {
+    let data = counting(0, 1000);
+    assert_eq!(hex(&sha256(&data)), "a8af099bf2e878609558dbf69d8f88f4a31040a8cf84b549a0cfa912f12ffc3f");
+    assert_eq!(hex(&hmac_sha256(&counting(0, 100), &data)), "d6e35afe3c1001d0e868230f7a1a908c09f89b537c385c847171631be819cb90");
+    let prk = hkdf_sha256_extract(&text("example-channel-v1 transcript"), &counting(0, 32));
+    let host = hkdf_sha256_expand(&prk, &text("example-channel-v1host-to-helper"), 36).unwrap();
+    assert_eq!(hex(&host), "2744c6731730a8da7dd023323e2d875af3a939e289a477570fb6f4523ebb867dc053db04");
+    let sas = hkdf_sha256_expand(&prk, &text("example-channel-v1sas"), 8).unwrap();
+    assert_eq!(hex(&sas), "7660cd6238904264");
+    let long = hkdf_sha256_expand(&prk, &text("example-channel-v1long"), 100).unwrap();
+    assert_eq!(hex(&long), "865f60c5058f2dff44508fdeec299f8c75f9685da6ebab5ddd7f607a52fc01f506ae4aafc4685b77184f2f346d7d43281e42d8f80b0894d649eec8849f0cf51436dbbaa3b013be07ffe466f7aec5731dca27a2248af7e60699e33bcd0a925fb38d6740df");
+    assert_eq!(base64url_encode(&counting(200, 0)), "");
+    assert_eq!(base64url_encode(&counting(200, 1)), "yA");
+    assert_eq!(base64url_encode(&counting(200, 2)), "yMk");
+    assert_eq!(base64url_encode(&counting(200, 3)), "yMnK");
+    assert_eq!(base64url_encode(&counting(200, 32)), "yMnKy8zNzs_Q0dLT1NXW19jZ2tvc3d7f4OHi4-Tl5uc");
+    assert_eq!(base64url_encode(&counting(200, 64)), "yMnKy8zNzs_Q0dLT1NXW19jZ2tvc3d7f4OHi4-Tl5ufo6err7O3u7_Dx8vP09fb3-Pn6-_z9_v8AAQIDBAUGBw");
+}
+
+#[test]
+fn base64url_reads_only_its_own_form() {
+    let mut n: usize = 0;
+    while n < 70 {
+        let data = counting(n * 7, n);
+        let back = base64url_decode(base64url_encode(&data).as_str()).unwrap();
+        assert_eq!(hex(&back), hex(&data));
+        n += 1;
+    }
+    assert!(base64url_decode("A").is_err());
+    assert!(base64url_decode("yA==").is_err());
+    assert!(base64url_decode("yB").is_err());
+    assert!(base64url_decode("yMl").is_err());
+    assert!(base64url_decode("ab+/").is_err());
+    assert!(base64url_decode("ab cd").is_err());
+}
+
+#[test]
+fn equal_and_random() {
+    assert!(equal(&text("same"), &text("same")));
+    assert!(equal(&text(""), &text("")));
+    assert!(!equal(&text("same"), &text("sane")));
+    assert!(!equal(&text("same"), &text("same ")));
+    let a = random_bytes(1000).unwrap();
+    let b = random_bytes(1000).unwrap();
+    assert_eq!(a.len(), 1000);
+    assert!(!equal(&a, &b));
+    assert!(!equal(&counting(0, 0), &a));
+    assert!(random_bytes(0).unwrap().is_empty());
+    assert!(random_bytes(16777217).is_err());
+}
+
+#[test]
+fn wipe_clears_the_secret() {
+    let mut secret = base64url_decode("yMnKy8zNzs_Q0dLT1NXW19jZ2tvc3d7f4OHi4-Tl5uc").unwrap();
+    assert_eq!(secret.len(), 32);
+    wipe(&mut secret);
+    assert_eq!(hex(&secret), hex(&repeat(0, 32)));
+    let mut empty: Vec<u8> = Vec::new();
+    wipe(&mut empty);
+    assert!(empty.is_empty());
+}

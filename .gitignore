@@ -12,12 +12,6 @@
 .vscode/
 .cursorrules
 
-# Rust / Cargo
-/target/
-**/*.rs.bk
-*.rlib
-*.rmeta
-
 # SwiftPM / Xcode-generated state
 .build/
 SourcePackages/
@@ -46,3 +40,8 @@ htmlcov/
 .pytest_cache/
 __pycache__/
 *.py[cod]
+
+# Clack
+.clack-out/
+.clack-evidence.json
+/clack/bridge/lib/

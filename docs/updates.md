@@ -26,7 +26,7 @@ The notice shows at most once a day per version. With **Install updates automati
 
 The last row shows the installed version on the left and **Check Now** on the right. After a check, one line below it gives the result (`UltraVox <new> is available — you have <current>.`, **UltraVox is up to date.** with the time of the check, or the cause of a failure).
 
-**Check Now** is disabled while an environment block is active (`ULTRAVOX_NO_UPDATE_CHECK=1`, CI, an agent host, or a development mirror build). The panel shows the reason instead of sending a request. This is the one remaining difference from the update contract.
+**Check Now** is disabled while an environment block is active (`ULTRAVOX_NO_UPDATE_CHECK=1`, CI or an agent host). The panel shows the reason instead of sending a request. This is the one remaining difference from the update contract.
 
 ## The check
 
@@ -41,7 +41,6 @@ The last row shows the installed version on the left and **Check Now** on the ri
 - **Check for updates automatically** is off. **Check Now** still works.
 - `ULTRAVOX_NO_UPDATE_CHECK=1` is set in UltraVox's environment. This turns off every update request, including **Check Now**.
 - `CI` is set, or UltraVox was started by an agent host that marks its processes (`CLAUDECODE`, `CODEX_SANDBOX`, `GEMINI_CLI`).
-- The build is a development mirror build (`mirror-debug`).
 - The update preference file cannot be read. Automatic checks stay off until you choose again in Settings.
 
 ### Official Pro builds
@@ -54,8 +53,7 @@ Automatic checks use only the anonymous public feed. In an official build with a
 - On macOS the new bundle must also carry the canonical Developer ID, sealed code, the designated requirement and a stapled notarization ticket.
 - The previous app is kept until the new one is in place. A failed verification or install leaves the installed version untouched and shows the cause.
 - Downloads go to a temporary folder (`ultravox-update-…` in the system temp directory) that is deleted on success and on every failure.
-- The one rollback copy of the previous version (`.UltraVox.previous-<id>.app` beside the app, or `<AppImage>.previous`) is deleted once the new version has run for a minute.
-- `.deb` and `.rpm` installs are updated by the system package manager, not by UltraVox.
+- The one rollback copy of the previous version (`.UltraVox.previous-<id>.app` beside the app) is deleted once the new version has run for a minute.
 
 Download requests to `github.com` send the User-Agent `ultravox-updater/<version>`. They happen only when you click **Install Update** or **Update**, or when **Install updates automatically** is on.
 

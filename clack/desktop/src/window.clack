@@ -1,0 +1,203 @@
+//! Windows. Every call works from any thread. Bezel counts in points; a Physical value here is that times the scale, as in Tauri.
+use serde_json::{json, Value};
+
+extern "C" {
+    #[axiom]
+    fn desktop_window(label: &str, op: &str, args: &str) -> String;
+    #[axiom]
+    fn desktop_attention(critical: i64);
+}
+
+fn call(label: &str, op: &str, args: Value) -> Result<Value, String> {
+    let text = unsafe {
+        desktop_window(label, op, &args.to_string())
+    };
+    if text.starts_with("!") {
+        return Err(text[1..].to_string());
+    }
+    match serde_json::from_str(&text) {
+        Ok(value) => Ok(value),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+pub fn find(label: &str) -> Option<WebviewWindow> {
+    match call(label, "state", json!({})) {
+        Ok(_) => Some(WebviewWindow::new(label)),
+        Err(_) => None,
+    }
+}
+
+// ---- Sizes and places ----
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LogicalPosition { pub x: f64, pub y: f64 }
+impl LogicalPosition {
+    pub fn new(x: f64, y: f64) -> LogicalPosition { LogicalPosition { x: x, y: y } }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LogicalSize { pub width: f64, pub height: f64 }
+impl LogicalSize {
+    pub fn new(width: f64, height: f64) -> LogicalSize { LogicalSize { width: width, height: height } }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PhysicalPosition { pub x: f64, pub y: f64 }
+impl PhysicalPosition {
+    pub fn to_logical<T>(&self, scale: f64) -> LogicalPosition { LogicalPosition { x: self.x / scale, y: self.y / scale } }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PhysicalSize { pub width: f64, pub height: f64 }
+impl PhysicalSize {
+    pub fn to_logical<T>(&self, scale: f64) -> LogicalSize { LogicalSize { width: self.width / scale, height: self.height / scale } }
+}
+
+// ---- Looks ----
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Theme { Light, Dark }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum UserAttentionType { Critical, Informational }
+
+/// The materials the app uses. Others are names in Bezel's docs/desktop.md.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Effect { UnderWindowBackground, FullScreenUI }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EffectState { FollowsWindowActiveState, Active, Inactive }
+#[derive(Clone, Copy, Debug)]
+pub struct Effects { effect: Effect, state: EffectState }
+pub struct EffectsBuilder { effect: Effect, state: EffectState }
+impl EffectsBuilder {
+    pub fn new() -> EffectsBuilder { EffectsBuilder { effect: Effect::UnderWindowBackground, state: EffectState::FollowsWindowActiveState } }
+    pub fn effect(mut self, effect: Effect) -> EffectsBuilder { self.effect = effect; self }
+    pub fn state(mut self, state: EffectState) -> EffectsBuilder { self.state = state; self }
+    pub fn build(self) -> Effects { Effects { effect: self.effect, state: self.state } }
+}
+
+// ---- One window ----
+
+#[derive(Clone, Debug)]
+pub struct WebviewWindow {
+    label: String,
+}
+/// Tauri's page inside a window. The app only asks it for its label.
+pub type Webview = WebviewWindow;
+
+impl WebviewWindow {
+    pub fn new(label: &str) -> WebviewWindow {
+        WebviewWindow {
+            label: label.to_string()
+        }
+    }
+    pub fn label(&self) -> &str {
+        self.label.as_str()
+    }
+    pub fn app_handle(&self) -> crate::AppHandle {
+        crate::handle()
+    }
+    fn act(&self, op: &str, args: Value) -> Result<(), String> {
+        call(&self.label, op, args)?;
+        Ok(())
+    }
+    fn number(&self, key: &str) -> Result<f64, String> {
+        let state = call(&self.label, "state", json!({}))?;
+        state[key].as_f64().ok_or("Bezel did not say".to_string())
+    }
+    fn flag(&self, key: &str) -> Result<bool, String> {
+        let state = call(&self.label, "state", json!({}))?;
+        state[key].as_bool().ok_or("Bezel did not say".to_string())
+    }
+    pub fn show(&self) -> Result<(), String> { self.act("show", json!({ "focus": false })) }
+    pub fn hide(&self) -> Result<(), String> { self.act("hide", json!({})) }
+    pub fn center(&self) -> Result<(), String> { self.act("center", json!({})) }
+    pub fn set_focus(&self) -> Result<(), String> { self.act("focus", json!({})) }
+    pub fn unminimize(&self) -> Result<(), String> { self.act("unminimize", json!({})) }
+    pub fn close(&self) -> Result<(), String> { self.act("close", json!({})) }
+    pub fn destroy(&self) -> Result<(), String> { self.act("destroy", json!({})) }
+    pub fn set_size(&self, size: LogicalSize) -> Result<(), String> { self.act("setSize", json!({ "width": size.width, "height": size.height })) }
+    pub fn set_position(&self, to: LogicalPosition) -> Result<(), String> { self.act("setPosition", json!({ "x": to.x, "y": to.y })) }
+    pub fn scale_factor(&self) -> Result<f64, String> { self.number("scaleFactor") }
+    pub fn outer_position(&self) -> Result<PhysicalPosition, String> {
+        let scale = self.scale_factor()?;
+        Ok(PhysicalPosition { x: self.number("x")? * scale, y: self.number("y")? * scale })
+    }
+    pub fn inner_size(&self) -> Result<PhysicalSize, String> {
+        let scale = self.scale_factor()?;
+        Ok(PhysicalSize { width: self.number("width")? * scale, height: self.number("height")? * scale })
+    }
+    pub fn is_visible(&self) -> Result<bool, String> { self.flag("visible") }
+    pub fn is_focused(&self) -> Result<bool, String> { self.flag("focused") }
+    pub fn set_theme(&self, theme: Option<Theme>) -> Result<(), String> {
+        let value = match theme {
+            Some(Theme::Light) => json!("light"),
+            Some(Theme::Dark) => json!("dark"),
+            None => Value::Null,
+        };
+        self.act("setTheme", json!({ "value": value }))
+    }
+    pub fn set_effects(&self, effects: Option<Effects>) -> Result<(), String> {
+        let args = match effects {
+            Some(effects) => {
+                let state = match effects.state {
+                    EffectState::FollowsWindowActiveState => "followsWindow",
+                    EffectState::Active => "active",
+                    EffectState::Inactive => "inactive",
+                };
+                let material = match effects.effect {
+                    Effect::UnderWindowBackground => "underWindowBackground",
+                    Effect::FullScreenUI => "fullScreenUI",
+                };
+                json!({ "value": material, "state": state })
+            }
+            None => json!({ "value": false }),
+        };
+        self.act("setVibrancy", args)
+    }
+    pub fn request_user_attention(&self, kind: Option<UserAttentionType>) -> Result<(), String> {
+        if let Some(kind) = kind {
+            let critical = if kind == UserAttentionType::Critical { 1 } else { 0 };
+            unsafe {
+                desktop_attention(critical)
+            };
+        }
+        Ok(())
+    }
+}
+
+pub enum WebviewUrl { App(String) }
+
+pub struct WebviewWindowBuilder {
+    label: String,
+    options: Value,
+}
+impl WebviewWindowBuilder {
+    pub fn new(app: &crate::AppHandle, label: &str, url: WebviewUrl) -> WebviewWindowBuilder {
+        let WebviewUrl::App(page) = url;
+        WebviewWindowBuilder {
+            label: label.to_string(), options: json!({ "url": page })
+        }
+    }
+    fn with(mut self, key: &str, value: Value) -> WebviewWindowBuilder {
+        self.options[key] = value;
+        self
+    }
+    pub fn title(self, title: &str) -> WebviewWindowBuilder { self.with("title", json!(title)) }
+    /// As in Tauri, without them the window is a plain rectangle: no title bar, rounded corners or edge.
+    pub fn decorations(self, on: bool) -> WebviewWindowBuilder { self.with("borderless", json!(!on)) }
+    pub fn transparent(self, on: bool) -> WebviewWindowBuilder { self.with("transparent", json!(on)) }
+    pub fn resizable(self, on: bool) -> WebviewWindowBuilder { self.with("resizable", json!(on)) }
+    pub fn shadow(self, on: bool) -> WebviewWindowBuilder { self.with("shadow", json!(on)) }
+    pub fn focused(self, on: bool) -> WebviewWindowBuilder { self.with("focus", json!(on)) }
+    pub fn visible(self, on: bool) -> WebviewWindowBuilder { self.with("visible", json!(on)) }
+    pub fn always_on_top(self, on: bool) -> WebviewWindowBuilder { self.with("alwaysOnTop", json!(on)) }
+    /// macOS's window level; `always_on_top` alone is 3 in Bezel, and was 5 in Tauri.
+    pub fn level(self, level: i64) -> WebviewWindowBuilder { self.with("level", json!(level)) }
+    /// The exact middle of the primary screen, as in Tauri.
+    pub fn center(self) -> WebviewWindowBuilder { self.with("center", json!(true)) }
+    pub fn min_inner_size(self, width: f64, height: f64) -> WebviewWindowBuilder { self.with("minWidth", json!(width)).with("minHeight", json!(height)) }
+    pub fn position(self, x: f64, y: f64) -> WebviewWindowBuilder { self.with("x", json!(x)).with("y", json!(y)) }
+    pub fn inner_size(self, width: f64, height: f64) -> WebviewWindowBuilder { self.with("width", json!(width)).with("height", json!(height)) }
+    pub fn build(self) -> Result<WebviewWindow, String> {
+        call(&self.label, "open", self.options)?;
+        Ok(WebviewWindow::new(&self.label))
+    }
+}

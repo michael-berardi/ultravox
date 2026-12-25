@@ -1,0 +1,910 @@
+//! The names of reqwest 0.12 that UltraTerm calls. README.md says what differs from the crate.
+pub mod url;
+pub mod header;
+pub mod error;
+mod proxy;
+mod wire;
+
+pub use crate::error::Error;
+pub use crate::url::Url;
+use crate::error::{fault, of_status, Cause, Kind};
+use crate::header::{HeaderMap, HeaderValue, IntoHeaderName, IntoHeaderValue};
+use crate::wire::{now, open, sooner, Framing, Target, Wire};
+use std::fmt::Display;
+use std::sync::Arc;
+use std::time::Duration;
+
+extern "C" {
+    // c/transport.c
+    #[axiom]
+    fn clk_rq_is_certificate(der: &Vec<u8>) -> bool;
+}
+
+// ---- StatusCode and Method ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusCode(u16);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidStatusCode {}
+
+impl StatusCode {
+    pub const CONTINUE: StatusCode = StatusCode(100);
+    pub const SWITCHING_PROTOCOLS: StatusCode = StatusCode(101);
+    pub const PROCESSING: StatusCode = StatusCode(102);
+    pub const EARLY_HINTS: StatusCode = StatusCode(103);
+    pub const OK: StatusCode = StatusCode(200);
+    pub const CREATED: StatusCode = StatusCode(201);
+    pub const ACCEPTED: StatusCode = StatusCode(202);
+    pub const NON_AUTHORITATIVE_INFORMATION: StatusCode = StatusCode(203);
+    pub const NO_CONTENT: StatusCode = StatusCode(204);
+    pub const RESET_CONTENT: StatusCode = StatusCode(205);
+    pub const PARTIAL_CONTENT: StatusCode = StatusCode(206);
+    pub const MULTI_STATUS: StatusCode = StatusCode(207);
+    pub const ALREADY_REPORTED: StatusCode = StatusCode(208);
+    pub const IM_USED: StatusCode = StatusCode(226);
+    pub const MULTIPLE_CHOICES: StatusCode = StatusCode(300);
+    pub const MOVED_PERMANENTLY: StatusCode = StatusCode(301);
+    pub const FOUND: StatusCode = StatusCode(302);
+    pub const SEE_OTHER: StatusCode = StatusCode(303);
+    pub const NOT_MODIFIED: StatusCode = StatusCode(304);
+    pub const USE_PROXY: StatusCode = StatusCode(305);
+    pub const TEMPORARY_REDIRECT: StatusCode = StatusCode(307);
+    pub const PERMANENT_REDIRECT: StatusCode = StatusCode(308);
+    pub const BAD_REQUEST: StatusCode = StatusCode(400);
+    pub const UNAUTHORIZED: StatusCode = StatusCode(401);
+    pub const PAYMENT_REQUIRED: StatusCode = StatusCode(402);
+    pub const FORBIDDEN: StatusCode = StatusCode(403);
+    pub const NOT_FOUND: StatusCode = StatusCode(404);
+    pub const METHOD_NOT_ALLOWED: StatusCode = StatusCode(405);
+    pub const NOT_ACCEPTABLE: StatusCode = StatusCode(406);
+    pub const PROXY_AUTHENTICATION_REQUIRED: StatusCode = StatusCode(407);
+    pub const REQUEST_TIMEOUT: StatusCode = StatusCode(408);
+    pub const CONFLICT: StatusCode = StatusCode(409);
+    pub const GONE: StatusCode = StatusCode(410);
+    pub const LENGTH_REQUIRED: StatusCode = StatusCode(411);
+    pub const PRECONDITION_FAILED: StatusCode = StatusCode(412);
+    pub const PAYLOAD_TOO_LARGE: StatusCode = StatusCode(413);
+    pub const URI_TOO_LONG: StatusCode = StatusCode(414);
+    pub const UNSUPPORTED_MEDIA_TYPE: StatusCode = StatusCode(415);
+    pub const RANGE_NOT_SATISFIABLE: StatusCode = StatusCode(416);
+    pub const EXPECTATION_FAILED: StatusCode = StatusCode(417);
+    pub const IM_A_TEAPOT: StatusCode = StatusCode(418);
+    pub const MISDIRECTED_REQUEST: StatusCode = StatusCode(421);
+    pub const UNPROCESSABLE_ENTITY: StatusCode = StatusCode(422);
+    pub const LOCKED: StatusCode = StatusCode(423);
+    pub const FAILED_DEPENDENCY: StatusCode = StatusCode(424);
+    pub const TOO_EARLY: StatusCode = StatusCode(425);
+    pub const UPGRADE_REQUIRED: StatusCode = StatusCode(426);
+    pub const PRECONDITION_REQUIRED: StatusCode = StatusCode(428);
+    pub const TOO_MANY_REQUESTS: StatusCode = StatusCode(429);
+    pub const REQUEST_HEADER_FIELDS_TOO_LARGE: StatusCode = StatusCode(431);
+    pub const UNAVAILABLE_FOR_LEGAL_REASONS: StatusCode = StatusCode(451);
+    pub const INTERNAL_SERVER_ERROR: StatusCode = StatusCode(500);
+    pub const NOT_IMPLEMENTED: StatusCode = StatusCode(501);
+    pub const BAD_GATEWAY: StatusCode = StatusCode(502);
+    pub const SERVICE_UNAVAILABLE: StatusCode = StatusCode(503);
+    pub const GATEWAY_TIMEOUT: StatusCode = StatusCode(504);
+    pub const HTTP_VERSION_NOT_SUPPORTED: StatusCode = StatusCode(505);
+    pub const VARIANT_ALSO_NEGOTIATES: StatusCode = StatusCode(506);
+    pub const INSUFFICIENT_STORAGE: StatusCode = StatusCode(507);
+    pub const LOOP_DETECTED: StatusCode = StatusCode(508);
+    pub const NOT_EXTENDED: StatusCode = StatusCode(510);
+    pub const NETWORK_AUTHENTICATION_REQUIRED: StatusCode = StatusCode(511);
+
+    pub fn from_u16(code: u16) -> Result<StatusCode, InvalidStatusCode> {
+        if code < 100 || code > 999 { Err(InvalidStatusCode {}) } else { Ok(StatusCode(code)) }
+    }
+    pub fn as_u16(&self) -> u16 { self.0 }
+    pub fn is_informational(&self) -> bool { self.as_u16() / 100 == 1 }
+    pub fn is_success(&self) -> bool { self.as_u16() / 100 == 2 }
+    pub fn is_redirection(&self) -> bool { self.as_u16() / 100 == 3 }
+    pub fn is_client_error(&self) -> bool { self.as_u16() / 100 == 4 }
+    pub fn is_server_error(&self) -> bool { self.as_u16() / 100 == 5 }
+
+    pub fn canonical_reason(&self) -> Option<&'static str> {
+        let words = match *self {
+            StatusCode::CONTINUE => "Continue",
+            StatusCode::SWITCHING_PROTOCOLS => "Switching Protocols",
+            StatusCode::PROCESSING => "Processing",
+            StatusCode::EARLY_HINTS => "Early Hints",
+            StatusCode::OK => "OK",
+            StatusCode::CREATED => "Created",
+            StatusCode::ACCEPTED => "Accepted",
+            StatusCode::NON_AUTHORITATIVE_INFORMATION => "Non Authoritative Information",
+            StatusCode::NO_CONTENT => "No Content",
+            StatusCode::RESET_CONTENT => "Reset Content",
+            StatusCode::PARTIAL_CONTENT => "Partial Content",
+            StatusCode::MULTI_STATUS => "Multi-Status",
+            StatusCode::ALREADY_REPORTED => "Already Reported",
+            StatusCode::IM_USED => "IM Used",
+            StatusCode::MULTIPLE_CHOICES => "Multiple Choices",
+            StatusCode::MOVED_PERMANENTLY => "Moved Permanently",
+            StatusCode::FOUND => "Found",
+            StatusCode::SEE_OTHER => "See Other",
+            StatusCode::NOT_MODIFIED => "Not Modified",
+            StatusCode::USE_PROXY => "Use Proxy",
+            StatusCode::TEMPORARY_REDIRECT => "Temporary Redirect",
+            StatusCode::PERMANENT_REDIRECT => "Permanent Redirect",
+            StatusCode::BAD_REQUEST => "Bad Request",
+            StatusCode::UNAUTHORIZED => "Unauthorized",
+            StatusCode::PAYMENT_REQUIRED => "Payment Required",
+            StatusCode::FORBIDDEN => "Forbidden",
+            StatusCode::NOT_FOUND => "Not Found",
+            StatusCode::METHOD_NOT_ALLOWED => "Method Not Allowed",
+            StatusCode::NOT_ACCEPTABLE => "Not Acceptable",
+            StatusCode::PROXY_AUTHENTICATION_REQUIRED => "Proxy Authentication Required",
+            StatusCode::REQUEST_TIMEOUT => "Request Timeout",
+            StatusCode::CONFLICT => "Conflict",
+            StatusCode::GONE => "Gone",
+            StatusCode::LENGTH_REQUIRED => "Length Required",
+            StatusCode::PRECONDITION_FAILED => "Precondition Failed",
+            StatusCode::PAYLOAD_TOO_LARGE => "Payload Too Large",
+            StatusCode::URI_TOO_LONG => "URI Too Long",
+            StatusCode::UNSUPPORTED_MEDIA_TYPE => "Unsupported Media Type",
+            StatusCode::RANGE_NOT_SATISFIABLE => "Range Not Satisfiable",
+            StatusCode::EXPECTATION_FAILED => "Expectation Failed",
+            StatusCode::IM_A_TEAPOT => "I'm a teapot",
+            StatusCode::MISDIRECTED_REQUEST => "Misdirected Request",
+            StatusCode::UNPROCESSABLE_ENTITY => "Unprocessable Entity",
+            StatusCode::LOCKED => "Locked",
+            StatusCode::FAILED_DEPENDENCY => "Failed Dependency",
+            StatusCode::TOO_EARLY => "Too Early",
+            StatusCode::UPGRADE_REQUIRED => "Upgrade Required",
+            StatusCode::PRECONDITION_REQUIRED => "Precondition Required",
+            StatusCode::TOO_MANY_REQUESTS => "Too Many Requests",
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE => "Request Header Fields Too Large",
+            StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS => "Unavailable For Legal Reasons",
+            StatusCode::INTERNAL_SERVER_ERROR => "Internal Server Error",
+            StatusCode::NOT_IMPLEMENTED => "Not Implemented",
+            StatusCode::BAD_GATEWAY => "Bad Gateway",
+            StatusCode::SERVICE_UNAVAILABLE => "Service Unavailable",
+            StatusCode::GATEWAY_TIMEOUT => "Gateway Timeout",
+            StatusCode::HTTP_VERSION_NOT_SUPPORTED => "HTTP Version Not Supported",
+            StatusCode::VARIANT_ALSO_NEGOTIATES => "Variant Also Negotiates",
+            StatusCode::INSUFFICIENT_STORAGE => "Insufficient Storage",
+            StatusCode::LOOP_DETECTED => "Loop Detected",
+            StatusCode::NOT_EXTENDED => "Not Extended",
+            StatusCode::NETWORK_AUTHENTICATION_REQUIRED => "Network Authentication Required",
+            _ => return None,
+        };
+        Some(words)
+    }
+}
+
+impl PartialEq<u16> for StatusCode {
+    pub fn eq(&self, other: &u16) -> bool { self.as_u16() == *other }
+}
+
+impl std::fmt::Display for StatusCode {
+    pub fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{} {}", self.as_u16(), self.canonical_reason().unwrap_or("<unknown status code>")) }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Method {
+    name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidMethod {}
+
+impl Clone for Method {
+    pub fn clone(&self) -> Method { Method { name: self.name.clone() } }
+}
+
+impl Method {
+    const fn known(name: &'static str) -> Method { Method { name: name.to_string() } }
+
+    pub const GET: Method = Method::known("GET");
+    pub const POST: Method = Method::known("POST");
+    pub const PUT: Method = Method::known("PUT");
+    pub const DELETE: Method = Method::known("DELETE");
+    pub const HEAD: Method = Method::known("HEAD");
+    pub const OPTIONS: Method = Method::known("OPTIONS");
+    pub const PATCH: Method = Method::known("PATCH");
+
+    pub fn from_bytes(name: &[u8]) -> Result<Method, InvalidMethod> {
+        let text = String::from_utf8_lossy(name).to_string();
+        // A tunnel is not something a caller can use here.
+        if !header::is_name(&text) || text == "CONNECT" { Err(InvalidMethod {}) } else { Ok(Method { name: text }) }
+    }
+
+    pub fn as_str(&self) -> &str { &self.name }
+}
+
+impl std::fmt::Display for Method {
+    pub fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.name) }
+}
+
+// ---- redirects and certificates ----
+
+pub mod redirect {
+    pub(crate) const MOST: usize = 10;
+
+    /// Whether and how often a redirect is followed: up to 10 times unless a client says otherwise.
+    #[derive(Debug, Clone)]
+    pub struct Policy {
+        pub(crate) most: Option<usize>,
+    }
+
+    impl Policy {
+        /// The redirect itself is the response.
+        pub fn none() -> Policy { Policy { most: None } }
+        pub fn limited(most: usize) -> Policy { Policy { most: Some(most) } }
+    }
+
+    impl Default for Policy {
+        pub fn default() -> Policy { Policy::limited(MOST) }
+    }
+}
+
+/// A root to trust beside those of the system.
+#[derive(Clone)]
+pub struct Certificate {
+    der: Vec<u8>,
+}
+
+impl Certificate {
+    pub fn from_der(der: &[u8]) -> Result<Certificate, Error> {
+        let bytes = der.to_vec();
+        if unsafe { clk_rq_is_certificate(&bytes) } { Ok(Certificate { der: bytes }) } else { Err(fault(Kind::Builder, Cause::new("not a certificate"))) }
+    }
+
+    /// The first certificate in the text.
+    pub fn from_pem(pem: &[u8]) -> Result<Certificate, Error> {
+        let text = String::from_utf8_lossy(pem).to_string();
+        let body = match text.split_once("-----BEGIN CERTIFICATE-----") {
+            Some((_, rest)) => rest.split("-----END").next().unwrap_or("").to_string(),
+            None => String::new(),
+        };
+        let packed: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        Certificate::from_der(&std::encoding::base64::decode(packed).unwrap_or_default())
+    }
+}
+
+// ---- Client ----
+
+struct Pin {
+    host: String,
+    addresses: Vec<String>,
+}
+
+struct Config {
+    headers: HeaderMap,
+    timeout: i64,
+    connect_timeout: i64,
+    redirects: Option<usize>,
+    https_only: bool,
+    proxies: bool,
+    pins: Vec<Pin>,
+    roots: Vec<u8>,
+}
+
+/// Cheap to clone. Every request has a connection of its own.
+pub struct Client {
+    config: Arc<Config>,
+}
+
+impl Clone for Client {
+    pub fn clone(&self) -> Client { Client { config: self.config.clone() } }
+}
+
+impl std::fmt::Debug for Client {
+    pub fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "Client {{ default_headers: {:?} }}", self.config.headers) }
+}
+
+impl Default for Client {
+    pub fn default() -> Client { Client::new() }
+}
+
+pub struct ClientBuilder {
+    config: Config,
+    error: Option<Error>,
+}
+
+fn milliseconds(d: Duration) -> i64 {
+    let ms = d.as_nanos().div_ceil(1000000);
+    if ms > 1000000000000 { 1000000000000 } else { ms as i64 }
+}
+
+impl ClientBuilder {
+    pub fn new() -> ClientBuilder {
+        let mut headers = HeaderMap::new();
+        headers.insert("accept", HeaderValue::from_static("*/*"));
+        ClientBuilder {
+            config: Config { headers: headers, timeout: -1, connect_timeout: -1, redirects: Some(redirect::MOST), https_only: false, proxies: true, pins: Vec::new(), roots: Vec::new() },
+            error: None,
+        }
+    }
+
+    pub fn build(self) -> Result<Client, Error> {
+        match self.error {
+            Some(error) => Err(error),
+            None => Ok(Client { config: Arc::new(self.config) }),
+        }
+    }
+
+    pub fn user_agent<V: IntoHeaderValue>(mut self, value: V) -> ClientBuilder {
+        match value.into_value() {
+            Ok(v) => { self.config.headers.insert("user-agent", v); }
+            Err(e) => self.error = Some(fault(Kind::Builder, Cause::new(&e.to_string()))),
+        }
+        self
+    }
+
+    /// Sent with every request that does not have a header of that name itself.
+    pub fn default_headers(mut self, headers: HeaderMap) -> ClientBuilder {
+        put_all(&mut self.config.headers, &headers);
+        self
+    }
+
+    /// From the start of the connection to the end of the body.
+    pub fn timeout(mut self, d: Duration) -> ClientBuilder {
+        self.config.timeout = milliseconds(d);
+        self
+    }
+
+    pub fn connect_timeout(mut self, d: Duration) -> ClientBuilder {
+        self.config.connect_timeout = milliseconds(d);
+        self
+    }
+
+    pub fn redirect(mut self, policy: redirect::Policy) -> ClientBuilder {
+        self.config.redirects = policy.most;
+        self
+    }
+
+    pub fn https_only(mut self, yes: bool) -> ClientBuilder {
+        self.config.https_only = yes;
+        self
+    }
+
+    /// Do not look at HTTPS_PROXY and the like.
+    pub fn no_proxy(mut self) -> ClientBuilder {
+        self.config.proxies = false;
+        self
+    }
+
+    pub fn resolve<A: Display>(self, host: &str, address: A) -> ClientBuilder { self.resolve_to_addrs(host, &[address]) }
+
+    /// Connects to these addresses for `host` and never asks DNS for it. Their ports are not used, as in the crate.
+    /// An address is std's SocketAddr or any Display formatting `1.2.3.4:443` or `[::1]:443`.
+    pub fn resolve_to_addrs<A: Display>(mut self, host: &str, addresses: &[A]) -> ClientBuilder {
+        let mut places: Vec<String> = Vec::new();
+        for address in addresses {
+            let text = address.to_string();
+            let ip = text.rsplit_once(':').map(|(ip, _)| ip).unwrap_or("");
+            let ip = ip.trim_matches(|c| c == '[' || c == ']').to_string();
+            // A name here would be asked of DNS, which is what pinning is to prevent.
+            if proxy::bytes_of(&ip).is_none() && self.error.is_none() { self.error = Some(fault(Kind::Builder, Cause::new("not an IP address and port to connect to"))); }
+            places.push(ip);
+        }
+        self.config.pins.push(Pin { host: host.to_ascii_lowercase(), addresses: places });
+        self
+    }
+
+    pub fn add_root_certificate(mut self, certificate: Certificate) -> ClientBuilder {
+        let n = certificate.der.len();
+        for shift in [24, 16, 8, 0] {
+            self.config.roots.push(((n >> shift) & 255) as u8);
+        }
+        self.config.roots.extend_from_slice(&certificate.der);
+        self
+    }
+}
+
+fn put_all(into: &mut HeaderMap, from: &HeaderMap) {
+    for (name, _) in from.iter() {
+        into.remove(name);
+    }
+    for (name, value) in from.iter() {
+        into.append(name, value);
+    }
+}
+
+/// What can stand for an address: a text or a `Url`, with http or https and a host.
+pub trait IntoUrl {
+    pub fn into_url(self) -> Result<Url, Error>;
+}
+
+fn fit(url: Url) -> Result<Url, Error> { if url.has_host() { Ok(url) } else { Err(fault(Kind::Builder, Cause::new("URL scheme is not allowed")).with_url(url)) } }
+
+fn read_url(text: &str) -> Result<Url, Error> {
+    match Url::parse(text) {
+        Ok(url) => fit(url),
+        Err(e) => Err(fault(Kind::Builder, Cause::new(&e.to_string()))),
+    }
+}
+
+impl IntoUrl for Url { pub fn into_url(self) -> Result<Url, Error> { fit(self) } }
+impl IntoUrl for &str { pub fn into_url(self) -> Result<Url, Error> { read_url(self) } }
+impl IntoUrl for String { pub fn into_url(self) -> Result<Url, Error> { read_url(&self) } }
+
+impl Client {
+    pub fn new() -> Client {
+        match ClientBuilder::new().build() {
+            Ok(client) => client,
+            Err(e) => panic!("Client::new(): {}", e),
+        }
+    }
+
+    pub fn builder() -> ClientBuilder { ClientBuilder::new() }
+    pub fn get<U: IntoUrl>(&self, url: U) -> RequestBuilder { self.request(Method::GET, url) }
+    pub fn post<U: IntoUrl>(&self, url: U) -> RequestBuilder { self.request(Method::POST, url) }
+    pub fn put<U: IntoUrl>(&self, url: U) -> RequestBuilder { self.request(Method::PUT, url) }
+    pub fn patch<U: IntoUrl>(&self, url: U) -> RequestBuilder { self.request(Method::PATCH, url) }
+    pub fn delete<U: IntoUrl>(&self, url: U) -> RequestBuilder { self.request(Method::DELETE, url) }
+    pub fn head<U: IntoUrl>(&self, url: U) -> RequestBuilder { self.request(Method::HEAD, url) }
+
+    /// A user and password in the address become basic authorization.
+    pub fn request<U: IntoUrl>(&self, method: Method, url: U) -> RequestBuilder {
+        let mut request = match url.into_url() {
+            Ok(url) => Ok(Request { method: method, url: url, headers: HeaderMap::new(), body: None, timeout: -1 }),
+            Err(e) => Err(e),
+        };
+        let mut login: Option<(String, Option<String>)> = None;
+        if let Ok(r) = &mut request {
+            let password = r.url.password().map(|p| String::from_utf8_lossy(&url::percent_decoded(p)).to_string());
+            if !r.url.username().is_empty() || password.is_some() {
+                login = Some((String::from_utf8_lossy(&url::percent_decoded(r.url.username())).to_string(), password));
+                let _ = r.url.set_username("");
+                let _ = r.url.set_password(None);
+            }
+        }
+        let builder = RequestBuilder { client: self.clone(), request: request };
+        match login {
+            Some((user, password)) => builder.basic_auth(user, password),
+            None => builder,
+        }
+    }
+
+    pub async fn execute(&self, request: Request) -> Result<Response, Error> { run(&self.config, request) }
+}
+
+// ---- Request ----
+
+pub struct Body {
+    bytes: Vec<u8>,
+}
+
+impl Body {
+    pub fn as_bytes(&self) -> Option<&[u8]> { Some(&self.bytes) }
+}
+
+impl Clone for Body {
+    pub fn clone(&self) -> Body { Body { bytes: self.bytes.clone() } }
+}
+
+pub trait IntoBody {
+    pub fn into_body(self) -> Body;
+}
+impl IntoBody for Body { pub fn into_body(self) -> Body { self } }
+impl IntoBody for Vec<u8> { pub fn into_body(self) -> Body { Body { bytes: self } } }
+impl IntoBody for String { pub fn into_body(self) -> Body { Body { bytes: self.as_bytes().to_vec() } } }
+impl IntoBody for &str { pub fn into_body(self) -> Body { Body { bytes: self.as_bytes().to_vec() } } }
+impl IntoBody for &[u8] { pub fn into_body(self) -> Body { Body { bytes: self.to_vec() } } }
+
+pub struct Request {
+    method: Method,
+    url: Url,
+    headers: HeaderMap,
+    body: Option<Body>,
+    timeout: i64,
+}
+
+impl Request {
+    pub fn new(method: Method, url: Url) -> Request { Request { method: method, url: url, headers: HeaderMap::new(), body: None, timeout: -1 } }
+    pub fn method(&self) -> &Method { &self.method }
+    pub fn url(&self) -> &Url { &self.url }
+    pub fn headers(&self) -> &HeaderMap { &self.headers }
+    pub fn headers_mut(&mut self) -> &mut HeaderMap { &mut self.headers }
+    pub fn body(&self) -> Option<&Body> { self.body.as_ref() }
+}
+
+impl std::fmt::Debug for Request {
+    pub fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "Request {{ method: {}, url: {:?}, headers: {:?} }}", self.method, self.url, self.headers) }
+}
+
+/// A fault while it is put together is kept, and `build` or `send` gives it.
+pub struct RequestBuilder {
+    client: Client,
+    request: Result<Request, Error>,
+}
+
+/// `[(name, value)]` or an object as pairs of texts. A value that is null is left out.
+fn pairs_of(value: &serde_json::Value) -> Result<Vec<(String, String)>, Error> {
+    let mut given: Vec<(String, serde_json::Value)> = Vec::new();
+    let bad = "unsupported value: expected pairs of a name and a text, number or boolean";
+    if let Some(object) = value.as_object() {
+        for (name, v) in object.iter() {
+            given.push((name.to_string(), v.clone()));
+        }
+    } else if let Some(list) = value.as_array() {
+        for pair in list.iter() {
+            match (pair[0].as_str(), pair.as_array().map(|p| p.len())) {
+                (Some(name), Some(2)) => given.push((name.to_string(), pair[1].clone())),
+                _ => return Err(fault(Kind::Builder, Cause::new(bad))),
+            }
+        }
+    } else if !value.is_null() {
+        return Err(fault(Kind::Builder, Cause::new(bad)));
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (name, v) in given.iter() {
+        if v.is_null() {
+            continue;
+        }
+        if v.is_array() || v.is_object() {
+            return Err(fault(Kind::Builder, Cause::new(bad)));
+        }
+        let text = match v.as_str() {
+            Some(s) => s.to_string(),
+            None => v.to_string(),
+        };
+        out.push((name.clone(), text));
+    }
+    Ok(out)
+}
+
+fn pairs_from<T: serde::Serialize + ?Sized>(value: &T) -> Result<Vec<(String, String)>, Error> {
+    match serde_json::to_value(value) {
+        Ok(v) => pairs_of(&v),
+        Err(e) => Err(fault(Kind::Builder, Cause::new(&e.to_string()))),
+    }
+}
+
+impl RequestBuilder {
+    fn fail(mut self, words: &str) -> RequestBuilder {
+        if self.request.is_ok() {
+            self.request = Err(fault(Kind::Builder, Cause::new(words)));
+        }
+        self
+    }
+
+    fn put(mut self, name: &str, value: HeaderValue, only_if_missing: bool) -> RequestBuilder {
+        if let Ok(r) = &mut self.request {
+            if !only_if_missing || !r.headers.contains_key(name) {
+                r.headers.append(name, value);
+            }
+        }
+        self
+    }
+
+    /// Beside a header of that name that is there already.
+    pub fn header<K: IntoHeaderName, V: IntoHeaderValue>(self, name: K, value: V) -> RequestBuilder {
+        match name.into_name() {
+            Ok(n) => match value.into_value() {
+                Ok(v) => self.put(n.as_str(), v, false),
+                Err(e) => self.fail(&e.to_string()),
+            },
+            Err(e) => self.fail(&e.to_string()),
+        }
+    }
+
+    /// In place of headers with the same names.
+    pub fn headers(mut self, headers: HeaderMap) -> RequestBuilder {
+        if let Ok(r) = &mut self.request {
+            put_all(&mut r.headers, &headers);
+        }
+        self
+    }
+
+    fn authorization(self, value: String) -> RequestBuilder {
+        match HeaderValue::from_bytes(value.as_bytes()) {
+            Ok(v) => {
+                let mut secret = v;
+                secret.set_sensitive(true);
+                self.put("authorization", secret, false)
+            }
+            Err(e) => self.fail(&e.to_string()),
+        }
+    }
+
+    pub fn bearer_auth<T: std::fmt::Display>(self, token: T) -> RequestBuilder { self.authorization(format!("Bearer {}", token)) }
+
+    pub fn basic_auth<U: std::fmt::Display, P: std::fmt::Display>(self, user: U, password: Option<P>) -> RequestBuilder {
+        let login = match password {
+            Some(p) => format!("{}:{}", user, p),
+            None => format!("{}:", user),
+        };
+        self.authorization(format!("Basic {}", std::encoding::base64::encode(login.as_bytes())))
+    }
+
+    pub fn body<B: IntoBody>(mut self, body: B) -> RequestBuilder {
+        if let Ok(r) = &mut self.request {
+            r.body = Some(body.into_body());
+        }
+        self
+    }
+
+    pub fn json<T: serde::Serialize + ?Sized>(self, value: &T) -> RequestBuilder {
+        match serde_json::to_vec(value) {
+            Ok(bytes) => self.put("content-type", HeaderValue::from_static("application/json"), true).body(bytes),
+            Err(e) => self.fail(&e.to_string()),
+        }
+    }
+
+    pub fn form<T: serde::Serialize + ?Sized>(self, value: &T) -> RequestBuilder {
+        match pairs_from(value) {
+            Ok(pairs) => {
+                let parts: Vec<String> = pairs.iter().map(|(n, v)| format!("{}={}", url::form_encoded(n), url::form_encoded(v))).collect();
+                self.put("content-type", HeaderValue::from_static("application/x-www-form-urlencoded"), true).body(parts.join("&"))
+            }
+            Err(e) => self.broken(e),
+        }
+    }
+
+    fn broken(mut self, error: Error) -> RequestBuilder {
+        self.request = Err(error);
+        self
+    }
+
+    /// Added to what the address has after its `?`.
+    pub fn query<T: serde::Serialize + ?Sized>(mut self, value: &T) -> RequestBuilder {
+        match pairs_from(value) {
+            Ok(pairs) => {
+                if let Ok(r) = &mut self.request {
+                    for (name, v) in pairs.iter() {
+                        r.url.query_pairs_mut().append_pair(name, v);
+                    }
+                    if r.url.query() == Some("") {
+                        r.url.set_query(None);
+                    }
+                }
+                self
+            }
+            Err(e) => self.broken(e),
+        }
+    }
+
+    /// In place of the client's.
+    pub fn timeout(mut self, d: Duration) -> RequestBuilder {
+        if let Ok(r) = &mut self.request {
+            r.timeout = milliseconds(d);
+        }
+        self
+    }
+
+    pub fn build(self) -> Result<Request, Error> { self.request }
+
+    pub async fn send(self) -> Result<Response, Error> {
+        match self.request {
+            Ok(request) => run(&self.client.config, request),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+// ---- sending ----
+
+fn same_origin(a: &Url, b: &Url) -> bool { a.scheme() == b.scheme() && a.host_str() == b.host_str() && a.port_or_known_default() == b.port_or_known_default() }
+
+fn put_line(out: &mut Vec<u8>, name: &str, value: &[u8]) {
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(b": ");
+    out.extend_from_slice(value);
+    out.extend_from_slice(b"\r\n");
+}
+
+/// The bytes of the request. `through` is the login for a proxy that gets the whole address.
+fn written(request: &Request, whole: bool, login: &str) -> Vec<u8> {
+    let url = &request.url;
+    let mut target = url.path().to_string();
+    if let Some(query) = url.query() {
+        target = format!("{}?{}", target, query);
+    }
+    let host = match url.port() {
+        Some(port) => format!("{}:{}", url.host_str().unwrap_or(""), port),
+        None => url.host_str().unwrap_or("").to_string(),
+    };
+    if whole {
+        target = format!("http://{}{}", host, target);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(format!("{} {} HTTP/1.1\r\n", request.method, target).as_bytes());
+    if !request.headers.contains_key("host") {
+        put_line(&mut out, "host", host.as_bytes());
+    }
+    for (name, value) in request.headers.iter() {
+        // These say how this package sends the message, so they are not the caller's.
+        if !matches!(name.as_str(), "content-length" | "transfer-encoding" | "connection") {
+            put_line(&mut out, name.as_str(), value.as_bytes());
+        }
+    }
+    let size = request.body.as_ref().map(|b| b.bytes.len()).unwrap_or(0);
+    if size > 0 || !matches!(request.method.as_str(), "GET" | "HEAD") {
+        put_line(&mut out, "content-length", size.to_string().as_bytes());
+    }
+    if !login.is_empty() {
+        put_line(&mut out, "proxy-authorization", login.as_bytes());
+    }
+    out.extend_from_slice(b"connection: close\r\n\r\n");
+    if let Some(body) = &request.body {
+        out.extend_from_slice(&body.bytes);
+    }
+    out
+}
+
+fn once(config: &Config, request: &Request, end: i64) -> Result<Response, Error> {
+    let url = &request.url;
+    let tls = url.scheme() == "https";
+    let host = url.host_str().unwrap_or("").trim_matches(['[', ']']).to_string();
+    let mut proxy: Option<proxy::Proxy> = None;
+    if config.proxies {
+        proxy = match proxy::from_environment(url) {
+            Ok(p) => p,
+            Err(why) => return Err(fault(Kind::Request, Cause::new(&why))),
+        };
+    }
+    let mut pinned: Vec<String> = Vec::new();
+    for pin in config.pins.iter() {
+        if pin.host == host {
+            if pin.addresses.is_empty() {
+                return Err(error::connecting(Cause::new("no address")));
+            }
+            pinned = pin.addresses.clone();
+        }
+    }
+    let mut login = String::new();
+    let whole = proxy.is_some() && !tls;
+    if let Some(p) = &proxy {
+        if whole && !p.user.is_empty() {
+            let both = format!("{}:{}", p.user, p.password);
+            login = format!("Basic {}", std::encoding::base64::encode(both.as_bytes()));
+        }
+    }
+    let target = Target { host: host, port: url.port_or_known_default().unwrap_or(0), tls: tls, pinned: pinned, roots: config.roots.clone(), proxy: proxy };
+    let connect_end = if config.connect_timeout < 0 { -1 } else { now() + config.connect_timeout };
+    let mut wire = open(&target, connect_end, end)?;
+    let session = wire.tls();
+    wire.send(&written(request, whole, &login));
+    let head = wire.head(request.method == Method::HEAD)?;
+    let length = match wire.framing() {
+        Framing::Length(n) => Some(n),
+        _ => None,
+    };
+    Ok(Response { status: StatusCode::from_u16(head.status).unwrap_or(StatusCode(head.status)), headers: head.headers, url: url.clone(), length: length, wire: wire, session: session })
+}
+
+fn run(config: &Config, given: Request) -> Result<Response, Error> {
+    let mut request = given;
+    let limit = if request.timeout >= 0 { request.timeout } else { config.timeout };
+    let end = if limit < 0 { -1 } else { now() + limit };
+    for (name, value) in config.headers.iter() {
+        if !request.headers.contains_key(name.clone()) || config.headers.get_all(name.clone()).len() > 1 {
+            request.headers.append(name, value);
+        }
+    }
+    let mut followed: usize = 0;
+    loop {
+        let scheme = request.url.scheme().to_string();
+        if (scheme != "http" && scheme != "https") || (config.https_only && scheme != "https") {
+            let kind = if followed > 0 { Kind::Redirect } else { Kind::Builder };
+            return Err(fault(kind, Cause::new("URL scheme is not allowed")).with_url(request.url.clone()));
+        }
+        let response = match once(config, &request, end) {
+            Ok(r) => r,
+            Err(e) => return Err(e.with_url(request.url.clone())),
+        };
+        let most = match config.redirects {
+            Some(n) => n,
+            None => return Ok(response),
+        };
+        let code = response.status.as_u16();
+        if !matches!(code, 301 | 302 | 303 | 307 | 308) {
+            return Ok(response);
+        }
+        let place = match response.headers.get("location") {
+            Some(value) => value.to_str().unwrap_or("").to_string(),
+            None => String::new(),
+        };
+        let mut next = match request.url.join(&place) {
+            Ok(url) => if place.is_empty() || !url.has_host() { return Ok(response) } else { url },
+            Err(_) => return Ok(response),
+        };
+        if followed >= most {
+            return Err(fault(Kind::Redirect, Cause::new("too many redirects")).with_url(request.url.clone()));
+        }
+        followed += 1;
+        if code == 303 || (code < 303 && request.method == Method::POST) {
+            if request.method != Method::HEAD {
+                request.method = Method::GET;
+            }
+            request.body = None;
+            request.headers.remove("content-type");
+            request.headers.remove("content-encoding");
+        }
+        let _ = next.set_username("");
+        let _ = next.set_password(None);
+        if !same_origin(&request.url, &next) {
+            // Any header of the caller can be a credential (X-Api-Key), and so can the body.
+            if request.body.is_some() {
+                return Err(fault(Kind::Redirect, Cause::new("the body is not sent on to another origin")).with_url(request.url.clone()));
+            }
+            let mut kept = HeaderMap::new();
+            for (name, value) in request.headers.iter() {
+                if !value.is_sensitive() && matches!(name.as_str(), "accept" | "accept-language" | "user-agent" | "range") {
+                    kept.append(name, value);
+                }
+            }
+            request.headers = kept;
+        }
+        request.url = next;
+    }
+}
+
+// ---- Response ----
+
+pub struct Response {
+    status: StatusCode,
+    headers: HeaderMap,
+    url: Url,
+    length: Option<u64>,
+    wire: Wire,
+    session: (i64, i64),
+}
+
+impl std::fmt::Debug for Response {
+    pub fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "Response {{ url: {:?}, status: {}, headers: {:?} }}", self.url, self.status, self.headers) }
+}
+
+impl Response {
+    pub fn status(&self) -> StatusCode { self.status }
+    pub fn headers(&self) -> &HeaderMap { &self.headers }
+    /// Where the answer came from, after redirects.
+    pub fn url(&self) -> &Url { &self.url }
+    /// What the server said the length of the body is. A chunked body has none.
+    pub fn content_length(&self) -> Option<u64> { self.length }
+    /// TLS version and cipher suite by their numbers, (0, 0) without TLS. Not in the crate; the tests use it.
+    pub fn tls_session(&self) -> (i64, i64) { self.session }
+
+    /// The next piece of the body as it arrives, None at its end. The time limit of the request goes on here.
+    pub async fn chunk(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        match self.wire.piece() {
+            Ok(piece) => Ok(piece),
+            Err(e) => Err(e.with_url(self.url.clone())),
+        }
+    }
+
+    pub async fn bytes(mut self) -> Result<Vec<u8>, Error> {
+        let mut all: Vec<u8> = Vec::new();
+        loop {
+            match self.wire.piece() {
+                Ok(Some(piece)) => all.extend_from_slice(&piece),
+                Ok(None) => return Ok(all),
+                Err(e) => return Err(e.with_url(self.url.clone())),
+            }
+        }
+    }
+
+    /// What is not UTF-8 becomes `\u{fffd}`.
+    pub async fn text(self) -> Result<String, Error> {
+        let all = self.bytes().await?;
+        Ok(String::from_utf8_lossy(&all).to_string())
+    }
+
+    pub async fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, Error> {
+        let url = self.url.clone();
+        let all = self.bytes().await?;
+        match serde_json::from_slice::<T>(&all) {
+            Ok(value) => Ok(value),
+            Err(e) => {
+                // serde_json quotes what it found, which can be a secret, so only the place is kept.
+                let words = e.to_string();
+                let at = match words.rfind(" at line ") {
+                    Some(from) => words[from..].to_string(),
+                    None => String::new(),
+                };
+                Err(fault(Kind::Decode, Cause::new(&format!("not the expected JSON{}", at))).with_url(url))
+            }
+        }
+    }
+
+    pub fn error_for_status(self) -> Result<Response, Error> {
+        if self.status.is_client_error() || self.status.is_server_error() { Err(of_status(self.status, self.url.clone())) } else { Ok(self) }
+    }
+
+    pub fn error_for_status_ref(&self) -> Result<&Response, Error> {
+        if self.status.is_client_error() || self.status.is_server_error() { Err(of_status(self.status, self.url.clone())) } else { Ok(self) }
+    }
+}
