@@ -1,20 +1,21 @@
 /* Matroska and WebM through nestegg (vendor/UPSTREAM.txt), which is included here to reach the codec name and private data
  * of codecs it has no constant for. */
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wextra"
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wextra"
+#ifndef __clang__
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
+#include "vendor.h"
 #pragma GCC visibility push(hidden)
 #include "../vendor/nestegg/src/nestegg.c"
 #pragma GCC visibility pop
-#pragma clang diagnostic pop
+#pragma GCC diagnostic pop
 #include "uv_internal.h"
-#include <AudioToolbox/AudioToolbox.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 typedef struct { int fd; int64_t at, size; bool failed; } File;
 static int64_t file_read(void *out, size_t n, void *u) {
     File *f = u;
-    ssize_t got = pread(f->fd, out, n, f->at);
+    ssize_t got = uv_pread(f->fd, out, n, f->at);
     if (got < 0) return f->failed = true, -1;
     f->at += got;
     return got;
@@ -73,7 +74,7 @@ static bool begin(nestegg *ne, unsigned *track, Audio *a, uv_error *err) {
         if (a->rate != 8000 && a->rate != 12000 && a->rate != 16000 && a->rate != 24000) a->rate = 48000;
         if (private.length >= 12) a->skip = (private.data[10] | (size_t)private.data[11] << 8) * a->rate / 48000, a->channels = private.data[9];
         if (a->channels < 1 || a->channels > 2) return uv_fail(err, UV_ERR_FORMAT, "no decoder for this audio codec: opus: unsupported number of channels");
-        a->codec = uv_codec_open(kAudioFormatOpus, a->rate, a->channels, 0, NULL, 0, err);
+        a->codec = uv_codec_open(UV_OPUS, a->rate, a->channels, 0, NULL, 0, err);
     } else if (IS("A_VORBIS")) {
         a->vorbis = uv_vorbis_open();
         for (unsigned i = 0; i < 3; i++) {
@@ -85,17 +86,18 @@ static bool begin(nestegg *ne, unsigned *track, Audio *a, uv_error *err) {
         uv_vorbis_format(a->vorbis, &a->rate, &a->channels);
     } else if (!strncmp(name, "A_AAC", 5) && (!name[5] || name[5] == '/')) {
         a->frames = 1024;
-        a->codec = uv_codec_open(kAudioFormatMPEG4AAC, a->rate, a->channels, 1024, private.data, private.length, err);
+        a->codec = uv_codec_open(UV_AAC, a->rate, a->channels, 1024, private.data, private.length, err);
+        if (a->codec) uv_codec_format(a->codec, &a->rate, &a->channels);
     } else if (IS("A_MPEG/L3")) {
         a->frames = a->rate >= 32000 ? 1152 : 576;
-        a->codec = uv_codec_open(kAudioFormatMPEGLayer3, a->rate, a->channels, a->frames, NULL, 0, err);
+        a->codec = uv_codec_open(UV_MP3, a->rate, a->channels, a->frames, NULL, 0, err);
     } else if (IS("A_FLAC") && private.length >= 42 && !memcmp(private.data, "fLaC", 4)) {
         a->frames = (uint32_t)private.data[10] << 8 | private.data[11];   /* the largest block */
-        a->codec = uv_codec_open(kAudioFormatFLAC, a->rate, a->channels, a->frames, private.data + 8, 34, err);
+        a->codec = uv_codec_open(UV_FLAC, a->rate, a->channels, a->frames, private.data + 8, 34, err);
     } else if (IS("A_ALAC") && private.length >= 24) {
         const uint8_t *c = private.data;
         a->frames = (uint32_t)c[0] << 24 | (uint32_t)c[1] << 16 | (uint32_t)c[2] << 8 | c[3];
-        a->codec = uv_codec_open(kAudioFormatAppleLossless, a->rate, a->channels, a->frames, c, private.length, err);
+        a->codec = uv_codec_open(UV_ALAC, a->rate, a->channels, a->frames, c, private.length, err);
     } else if (!strncmp(name, "A_PCM/", 6)) {
         a->real = IS("A_PCM/FLOAT/IEEE"), a->big = IS("A_PCM/INT/BIG"), a->pcm = params.depth / 8;
         if (params.depth % 8 || a->pcm < 1 || a->pcm > 4 || (a->real && a->pcm != 4))
@@ -120,10 +122,10 @@ static const float *pcm(Audio *a, const uint8_t *p, size_t size, size_t *frames)
 
 int uv_mkv_decode(int fd, uv_out *out, uv_error *err) {
     uint8_t magic[4];
-    struct stat st;
-    if (pread(fd, magic, 4, 0) != 4 || memcmp(magic, "\x1a\x45\xdf\xa3", 4)) return 0;
-    if (fstat(fd, &st)) return uv_fail_errno(err, errno), -1;
-    File file = {fd, 0, st.st_size, false};
+    uv_stat st;
+    if (uv_pread(fd, magic, 4, 0) != 4 || memcmp(magic, "\x1a\x45\xdf\xa3", 4)) return 0;
+    if (uv_stat_fd(fd, &st)) return uv_fail_errno(err, errno), -1;
+    File file = {fd, 0, st.size, false};
     nestegg *ne = NULL;
     unsigned track = 0;
     Audio a = {0};

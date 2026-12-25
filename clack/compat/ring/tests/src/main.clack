@@ -24,10 +24,14 @@ fn known_digests() {
     assert_eq!(hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
     assert_eq!(hex("abc".as_bytes()), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     let tuple = "säcond ✓".to_string();
-    let done = std::process::Command::new("/bin/sh").args(["-c", "printf %s 'säcond ✓' | /usr/bin/shasum -a 256"]).output().unwrap();
     let chained: String = ring::digest::digest(&ring::digest::SHA256, tuple.as_bytes())
         .as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
-    assert!(String::from_utf8_lossy(&done.stdout).starts_with(chained.as_str()));
+    assert_eq!(chained, "bd05cbef3b52fdd73f2f291dc9c171ac37ad4e8c41bb48df817894ce92484c25");
+    #[cfg(target_os = "macos")]
+    {
+        let done = std::process::Command::new("/bin/sh").args(["-c", "printf %s 'säcond ✓' | /usr/bin/shasum -a 256"]).output().unwrap();
+        assert!(String::from_utf8_lossy(&done.stdout).starts_with(chained.as_str()));
+    }
     assert_eq!(text(ring::digest::digest(&ring::digest::SHA256, b"abc").as_ref())[..8], *"ba7816bf");
     assert_eq!(ring::digest::SHA256.output_len(), 32);
 }

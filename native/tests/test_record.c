@@ -1,7 +1,13 @@
 /* Recording with a source of its own: no microphone is opened. */
 #include "../c/uv_internal.h"
 #include "check.h"
+#ifdef _WIN32
+#include <malloc.h>
+#elif defined __APPLE__
 #include <malloc/malloc.h>
+#elif defined __linux__
+#include <malloc.h>
+#endif
 #include <pthread.h>
 #include <stdatomic.h>
 
@@ -42,15 +48,21 @@ static void *fake_open(void *ctx, const uv_input *in, uint32_t rate, uint32_t ch
 }
 static void fake_close(void *stream) { atomic_fetch_add(&((Fake *)stream)->closed, 1); }
 
+/* A name the list does not show, as the ALSA names that UltraVox 0.13 saved on Linux. */
+static bool fake_find(void *ctx, const char *name, uv_input *out) {
+    Fake *f = ctx;
+    return !strcmp(name, "hidden") && (*out = f->in[2], true);
+}
+
 static uv_input input(const char *name, bool preferred, uint32_t channels, double low, double high, uint32_t rate) {
     uv_input in = {.is_default = preferred, .channels = channels, .rates = 1, .rate = {{low, high}}, .default_rate = rate, .default_channels = channels};
     strcpy(in.name, name);
     return in;
 }
 #define FAKE(...) Fake f = {.in = {input("Built-in", true, 1, 48000, 48000, 48000), input("USB Mic", false, 2, 44100, 44100, 44100), input("Headset", false, 1, 16000, 16000, 16000)}, .count = 3, __VA_ARGS__}; \
-    uv_source source = {&f, fake_list, fake_default, fake_open, fake_close}; uv_recorder *r = uv_recorder_new_with(&source); uv_error err = {0}; uv_recording rec = {0}; (void)rec; (void)err
+    uv_source source = {&f, fake_list, fake_default, fake_open, fake_close, fake_find}; uv_recorder *r = uv_recorder_new_with(&source); uv_error err = {0}; uv_recording rec = {0}; (void)rec; (void)err
 
-static char dir[64], path[128];
+static char dir[700], path[800];
 static void push(Fake *f, float value, uint32_t frames) {
     float block[4096];
     for (uint32_t i = 0; i < frames * f->channels; i++) block[i] = value;
@@ -150,7 +162,6 @@ static void device_list(void) {
 static void records_default_device(void) {
     FAKE(0);
     uint64_t start = 0;
-    struct stat st;
     CHECK(uv_recorder_start(r, path, NULL, 16000, 1, &start, &err), "%s", err.text);
     CHECK(start > 1700000000000ull && uv_recorder_is_recording(r) && uv_recorder_level(r) == 0);
     CHECK(!strcmp(f.name, "Built-in") && f.rate == 48000 && f.channels == 1);
@@ -164,8 +175,17 @@ static void records_default_device(void) {
     size_t n;
     float *x = read_wav(&n);
     CHECK(n == 16000 && x[0] == .25f && x[15999] == .25f);
-    CHECK(!stat(path, &st) && (st.st_mode & 0777) == 0600 && !stat(dir, &st) && (st.st_mode & 0777) == 0700);
+    CHECK(only_mine(path) && only_mine(dir));
     free(x), uv_recorder_free(r);
+}
+static void hidden_device_is_found_by_name(void) {
+    FAKE(0);
+    CHECK(uv_recorder_start(r, path, "cpal:hidden", 16000, 1, NULL, &err) && !strcmp(f.name, "Headset"), "%s", err.text);
+    push(&f, .5f, 3200);
+    CHECK(uv_recorder_stop(r, &rec, &err) && rec.duration_ms == 200);
+    CHECK(!uv_recorder_start(r, path, "cpal:gone", 16000, 1, NULL, &err));
+    SAYS(err, "input device not found: gone");
+    uv_recorder_free(r);
 }
 static void default_change_is_used_next_time(void) {
     FAKE(0);
@@ -258,7 +278,10 @@ static void failed_starts(void) {
     CHECK(!uv_recorder_start(r, path, NULL, 16000, 1, NULL, &err) && err.code == UV_ERR_STREAM && access(path, F_OK));
     f.fail_early = false;
     int before = f.opened - f.closed;
-    char link[140], target[140];
+#ifdef _WIN32
+    (void)before;                       /* only administrators may make links there */
+#else
+    char link[820], target[820];
     snprintf(link, sizeof link, "%s.link", path), snprintf(target, sizeof target, "%s.target", path);
     FILE *t = fopen(target, "w");
     fputs("mine", t), fclose(t), symlink(target, link);
@@ -267,6 +290,7 @@ static void failed_starts(void) {
     struct stat st;
     CHECK(!stat(target, &st) && st.st_size == 4 && f.opened - f.closed == before);
     unlink(link), unlink(target);
+#endif
     uv_recorder_free(r);
 }
 static void slow_start_times_out(void) {
@@ -286,7 +310,8 @@ static void slow_start_times_out(void) {
     for (int i = 0; i < 2000 && !(again = uv_recorder_start(r, path, NULL, 16000, 1, NULL, &err)); i++) usleep(1000);
     CHECK(again, "%s", err.text);
     uv_recorder_stop(r, NULL, &err), unlink(path);
-    f.release = false, f.closed = 0;
+    f.release = false;
+    f.closed = 0;
     uv_recorder_startup_limit(r, 20);
     CHECK(!uv_recorder_start(r, path, NULL, 16000, 1, NULL, &err));
     uv_recorder_free(r);                        /* while its thread still starts */
@@ -330,6 +355,10 @@ static void every_sample_arrives_once(void) {
     free(x), uv_recorder_free(r);
 }
 
+#ifndef __APPLE__
+/* c/clack.c names it; test_whisper.c has its tests. */
+char *uv_whisper_transcribe(const char *model, const char *path, const uv_whisper_options *o, const char *id, uv_error *err) { return (void)model, (void)path, (void)o, (void)id, (void)err, NULL; }
+#endif
 typedef struct { char *data; size_t len, cap; } ClackText;
 extern int64_t uvk_devices(int64_t *count, ClackText *msg);
 extern bool uvk_device(int64_t i, ClackText *id, ClackText *name);
@@ -343,7 +372,12 @@ static void *list_devices_thread(void *arg) {
     bool explicit_free = *(bool *)arg;
     int64_t count = 0;
     ClackText msg = {0};
-    CHECK(uvk_devices(&count, &msg) == UV_OK, "%s", msg.data ? msg.data : "");
+    int64_t code = uvk_devices(&count, &msg);
+#ifdef __APPLE__
+    CHECK(code == UV_OK, "%s", msg.data ? msg.data : "");
+#else
+    CHECK(code == UV_OK || (code == UV_ERR_DEVICE && msg.len > 0 && !count), "%s", msg.data ? msg.data : "");      /* a machine without a sound system */
+#endif
     CHECK(count >= 0);
     for (int64_t i = 0; i < count; i++) {
         ClackText id = {0}, name = {0};
@@ -360,6 +394,22 @@ static void *list_devices_thread(void *arg) {
     free_text(&msg);
     return NULL;
 }
+#ifndef SANITIZED
+static size_t heap_used(void) {
+#ifdef __APPLE__
+    malloc_statistics_t now = {0};
+    malloc_zone_statistics(NULL, &now);
+    return now.size_in_use;
+#elif defined __linux__
+    return mallinfo2().uordblks;
+#else
+    size_t sum = 0;
+    _HEAPINFO at = {0};
+    while (_heapwalk(&at) == _HEAPOK) sum += at._useflag == _USEDENTRY ? at._size : 0;
+    return sum;
+#endif
+}
+#endif
 static void device_list_releases_thread_memory(void) {
     /* Runs the real uvk_devices/uvk_device/uvk_devices_free path (properties only, no recording) on short-lived threads. */
     bool free_now = true, free_on_exit = false;
@@ -368,9 +418,8 @@ static void device_list_releases_thread_memory(void) {
         pthread_create(&t, NULL, list_devices_thread, &free_now);
         pthread_join(t, NULL);
     }
-#if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
-    malloc_statistics_t before = {0}, after = {0};
-    malloc_zone_statistics(NULL, &before);
+#ifndef SANITIZED
+    size_t before = heap_used();
     const int rounds = 120;
 #else
     const int rounds = 8;
@@ -380,21 +429,20 @@ static void device_list_releases_thread_memory(void) {
         pthread_create(&t, NULL, list_devices_thread, i % 2 == 0 ? &free_now : &free_on_exit);
         pthread_join(t, NULL);
     }
-#if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
-    malloc_zone_statistics(NULL, &after);
+#ifndef SANITIZED
+    size_t after = heap_used();
     /* Previously each thread leaked >= 20 * sizeof(uv_device) (~10.4 KB, >1.2 MB over 120 threads). */
-    size_t growth = after.size_in_use > before.size_in_use ? after.size_in_use - before.size_in_use : 0;
+    size_t growth = after > before ? after - before : 0;
     CHECK(growth < (size_t)rounds * 2048, "heap grew by %zu bytes over %d threads", growth, rounds);
 #endif
 }
 
 int main(void) {
-    snprintf(dir, sizeof dir, "%s", "/tmp/uv-record-XXXXXX");
-    mkdtemp(dir);
+    temp_dir(dir, sizeof dir - 10, "record");
     strcat(dir, "/deep/er");
     snprintf(path, sizeof path, "%s/r.wav", dir);
     TEST(level_meter); TEST(resampler_ignores_chunk_borders); TEST(resampler_refuses_bad_input); TEST(device_list);
-    TEST(records_default_device); TEST(default_change_is_used_next_time); TEST(chosen_device_and_mixing);
+    TEST(records_default_device); TEST(hidden_device_is_found_by_name); TEST(default_change_is_used_next_time); TEST(chosen_device_and_mixing);
     TEST(lost_device_keeps_the_audio); TEST(lost_device_without_audio_names_the_cause); TEST(silence_short_and_overflow);
     TEST(failed_starts); TEST(slow_start_times_out); TEST(free_ends_a_recording); TEST(every_sample_arrives_once); TEST(device_list_releases_thread_memory);
     unlink(path), rmdir(dir);

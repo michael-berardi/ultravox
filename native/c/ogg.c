@@ -1,10 +1,6 @@
 /* Ogg files with Opus, Vorbis or FLAC. Every page is checked before anything is decoded: Telegram leaves out the
  * end-of-stream flag, so completeness is judged by checksums, page numbers and packet ends instead. */
 #include "uv_internal.h"
-#include <AudioToolbox/AudioToolbox.h>
-#include <errno.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #define BAD(why) return uv_fail(err, UV_ERR_FORMAT, "invalid OGG: " why)
 #define PAGE_MAX (27 + 255 + 255 * 255)
@@ -20,7 +16,7 @@ static size_t take(Reader *r, void *out, size_t n) {
     size_t done = 0;
     while (done < n) {
         if (r->from == r->to) {
-            ssize_t got = pread(r->fd, r->data, sizeof r->data, r->at);
+            ssize_t got = uv_pread(r->fd, r->data, sizeof r->data, r->at);
             if (got <= 0) break;
             r->from = 0, r->to = (size_t)got, r->at += got;
         }
@@ -111,7 +107,7 @@ static bool begin(Track *t, const uint8_t *p, size_t n, uv_error *err) {
     if (t->kind == OPUS) {
         t->channels = p[9], t->rate = 48000, t->skip = p[10] | (size_t)p[11] << 8, t->headers = 1;
         if (t->channels < 1 || t->channels > 2) return uv_fail(err, UV_ERR_FORMAT, "no decoder for this audio codec: opus: unsupported number of channels");
-        return (t->codec = uv_codec_open(kAudioFormatOpus, 48000, t->channels, 0, NULL, 0, err)) != NULL;
+        return (t->codec = uv_codec_open(UV_OPUS, 48000, t->channels, 0, NULL, 0, err)) != NULL;
     }
     if (t->kind == VORBIS) {
         t->headers = 2, t->vorbis = uv_vorbis_open();
@@ -123,7 +119,7 @@ static bool begin(Track *t, const uint8_t *p, size_t n, uv_error *err) {
     t->headers = (uint32_t)p[7] << 8 | p[8];
     t->rate = (uint32_t)info[10] << 12 | (uint32_t)info[11] << 4 | info[12] >> 4;
     t->channels = (info[12] >> 1 & 7) + 1u;
-    return (t->codec = uv_codec_open(kAudioFormatFLAC, t->rate, t->channels, (uint32_t)info[2] << 8 | info[3], info, 34, err)) != NULL;
+    return (t->codec = uv_codec_open(UV_FLAC, t->rate, t->channels, (uint32_t)info[2] << 8 | info[3], info, 34, err)) != NULL;
 }
 
 static uint32_t flac_frames(const uint8_t *p, size_t n) {
@@ -155,7 +151,7 @@ static bool decode(Track *t, const uint8_t *p, size_t n, int64_t granule, bool l
     if (!pcm) return false;
     size_t need = (t->frames + frames) * t->channels;
     if (need > t->cap) t->page = uv_grow(t->page, (t->cap = need * 2) * sizeof(float));
-    memcpy(t->page + t->frames * t->channels, pcm, frames * t->channels * sizeof(float));
+    if (frames) memcpy(t->page + t->frames * t->channels, pcm, frames * t->channels * sizeof(float));
     t->frames += frames;
     return true;
 }
@@ -227,9 +223,9 @@ static bool decode_track(int fd, uv_out *out, uv_error *err) {
 
 int uv_ogg_decode(int fd, uv_out *out, uv_error *err) {
     uint8_t magic[4];
-    struct stat st;
-    if (pread(fd, magic, 4, 0) != 4 || memcmp(magic, "OggS", 4)) return 0;
-    if (fstat(fd, &st)) return uv_fail_errno(err, errno), -1;
-    if ((uint64_t)st.st_size > UV_MAX_BYTES) return uv_fail(err, UV_ERR_FORMAT, "invalid OGG: input exceeds the 2 GB limit"), -1;
+    uv_stat st;
+    if (uv_pread(fd, magic, 4, 0) != 4 || memcmp(magic, "OggS", 4)) return 0;
+    if (uv_stat_fd(fd, &st)) return uv_fail_errno(err, errno), -1;
+    if ((uint64_t)st.size > UV_MAX_BYTES) return uv_fail(err, UV_ERR_FORMAT, "invalid OGG: input exceeds the 2 GB limit"), -1;
     return check_pages(fd, err) && decode_track(fd, out, err) ? 1 : -1;
 }

@@ -43,6 +43,12 @@ extern "C" {
     fn uvk_unpack(archive: &str, dir: &str, names: &str, msg: &mut String) -> i64;
 }
 
+#[cfg(not(target_os = "macos"))]
+extern "C" {
+    #[axiom]
+    fn uvk_whisper_transcribe(model: &str, path: &str, language: &str, prompt: &str, flags: i64, temperature: f64, no_speech: f64, beam: i64, id: &str, out: &mut String, msg: &mut String) -> i64;
+}
+
 pub const SILENT_INPUT: i64 = 2;
 pub const ALREADY_RECORDING: i64 = 7;
 pub const NOT_RECORDING: i64 = 8;
@@ -223,6 +229,46 @@ pub fn transcribe(models: &str, path: &str, id: &str) -> Result<String, Error> {
     let mut msg = String::new();
     let code = unsafe {
         uvk_transcribe(models, path, id, &mut out, &mut msg)
+    };
+    done(code, &msg)?;
+    Ok(out)
+}
+
+/// How Whisper reads a recording; the settings of the same names.
+#[cfg(not(target_os = "macos"))]
+pub struct WhisperOptions {
+    /// "de"; "" or "auto": the model finds out.
+    pub language: String,
+    pub prompt: String,
+    pub translate: bool,
+    pub suppress_blank: bool,
+    pub timestamps: bool,
+    pub beam_search: bool,
+    pub beam_size: i64,
+    pub temperature: f64,
+    pub no_speech_threshold: f64,
+}
+
+/// The text of a media file with a multilingual ggml model. `id` as for `transcribe`.
+#[cfg(not(target_os = "macos"))]
+pub fn whisper_transcribe(model: &str, path: &str, options: &WhisperOptions, id: &str) -> Result<String, Error> {
+    let mut flags: i64 = 0;
+    if options.translate {
+        flags += 1;
+    }
+    if options.suppress_blank {
+        flags += 2;
+    }
+    if options.timestamps {
+        flags += 4;
+    }
+    if options.beam_search {
+        flags += 8;
+    }
+    let mut out = String::new();
+    let mut msg = String::new();
+    let code = unsafe {
+        uvk_whisper_transcribe(model, path, options.language.as_str(), options.prompt.as_str(), flags, options.temperature, options.no_speech_threshold, options.beam_size, id, &mut out, &mut msg)
     };
     done(code, &msg)?;
     Ok(out)

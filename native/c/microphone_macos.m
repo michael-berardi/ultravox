@@ -220,6 +220,6 @@ static void *open_stream(void *ctx, const uv_input *in, uint32_t rate, uint32_t 
 }
 
 const uv_source *uv_system_source(void) {
-    static const uv_source source = {NULL, list, default_input, open_stream, close_stream};
+    static const uv_source source = {NULL, list, default_input, open_stream, close_stream, NULL};
     return &source;
 }

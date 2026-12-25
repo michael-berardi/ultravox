@@ -8,7 +8,7 @@ fn fixture(name: &str) -> String {
 
 #[test]
 fn decodes_and_names_errors() {
-    let dest = format!("/tmp/uvnative-{}.wav", std::time::monotonic_ns());
+    let dest = format!("{}/uvnative-{}.wav", std::env::temp_dir(), std::time::monotonic_ns());
     let ms = decode_to_wav(fixture("speech.opus").as_str(), dest.as_str()).unwrap();
     assert_eq!(ms, 3000);
     match decode_to_wav(fixture("speech.opus").as_str(), dest.as_str()) {
@@ -56,20 +56,44 @@ fn a_missing_model_is_an_error() {
     speech_unload();
 }
 
+/// How many microphones there are; -1 where a Linux machine has no sound system, which is an error with a cause.
+fn microphones() -> i64 {
+    match devices() {
+        Ok(list) => list.len() as i64,
+        Err(e) => {
+            assert!(cfg!(target_os = "linux"));
+            assert_eq!(e.code, 4);
+            assert!(e.message.contains("neither PulseAudio nor PipeWire runs"));
+            -1
+        },
+    }
+}
+
 #[test]
 fn devices_from_threads_without_recording() {
-    let first = devices().unwrap();
+    let first = microphones();
     let mut handles = Vec::new();
     let mut i = 0;
     while i < 4 {
-        handles.push(std::thread::spawn(|| {
-            let list = devices().unwrap();
-            list.len()
-        }));
+        handles.push(std::thread::spawn(|| microphones()));
         i += 1;
     }
     for h in handles {
-        let count = h.join().unwrap();
-        assert_eq!(count, first.len());
+        assert_eq!(h.join().unwrap(), first);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn whisper_without_a_model_is_an_error() {
+    let options = WhisperOptions {
+        language: "auto".to_string(), prompt: String::new(), translate: false, suppress_blank: true, timestamps: false, beam_search: false, beam_size: 5, temperature: 0.0, no_speech_threshold: 0.6
+    };
+    match whisper_transcribe("/nonexistent/ggml-base.bin", fixture("speech.wav").as_str(), &options, "") {
+        Ok(_) => assert!(false),
+        Err(e) => {
+            assert_eq!(e.code, 26);
+            assert!(e.message.starts_with("Whisper model is not downloaded"));
+        },
     }
 }

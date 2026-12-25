@@ -1,10 +1,12 @@
 [package]
 name = "ring"
 version = "0.17.14"
-description = "The part of the Rust ring crate that UltraTerm uses: SHA-256, random bytes, X25519, HKDF and ChaCha20-Poly1305. On the system's crypto and libsodium, through Clack's syscrypto and sodium. macOS."
+description = "The part of the Rust ring crate that UltraTerm uses: SHA-256, random bytes, X25519, HKDF and ChaCha20-Poly1305."
 
 [build]
-c_sources = ["c/sha256.c"]
+macos_c_sources = ["c/sha256.c"]
+linux_c_sources = ["c/sha256_portable.c"]
+windows_c_sources = ["c/sha256_portable.c"]
 
 [dependencies]
 sodium = { path = "../../library/sodium" }

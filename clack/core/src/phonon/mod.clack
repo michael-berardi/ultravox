@@ -6,7 +6,10 @@
 
 mod install;
 
-pub use install::{cleanup_superseded, install, install_progress, is_installed, MODEL_DIR_NAME};
+pub use install::{cleanup_superseded, install, install_progress, is_installed, sha256_file, MODEL_DIR_NAME};
+
+#[cfg(not(target_os = "macos"))]
+pub use uvnative::WhisperOptions;
 
 use std::path::Path;
 
@@ -45,6 +48,11 @@ fn native_error(error: uvnative::Error) -> PhononError {
     }
 }
 
+/// Where the app keeps the engine's libraries on Linux and Windows. The Mac's are in the bundle, signed with it.
+pub fn set_library_dir(dir: &Path) {
+    uvnative::speech_library_dir(&dir.to_string_lossy());
+}
+
 /// Ask a running (or about-to-run) transcription for `recording_id` to stop at its next window.
 pub fn cancel(recording_id: &str) {
     uvnative::speech_cancel(recording_id);
@@ -58,6 +66,20 @@ pub fn prepare(models_dir: &Path) -> Result<(), PhononError> {
 /// Why `transcribe_file` returned no text for `wav`, in plain words, for error messages.
 pub fn explain_empty(wav: &Path) -> String {
     uvnative::explain_empty(&wav.to_string_lossy())
+}
+
+/// The multilingual model of Linux and Windows. `cancel` stops this one too.
+#[cfg(not(target_os = "macos"))]
+pub fn transcribe_with_whisper(model: &Path, audio: &Path, options: &WhisperOptions, recording_id: &str) -> Result<String, String> {
+    if !model.is_file() {
+        return Err(format!("Whisper model is not downloaded: {}", model.display()));
+    }
+    let text = uvnative::whisper_transcribe(&model.to_string_lossy(), &audio.to_string_lossy(), options, recording_id).map_err(|e| e.message)?;
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        return Err(format!("transcription returned empty text: {}", explain_empty(audio)));
+    }
+    Ok(text)
 }
 
 /// Transcribe an audio file with Phonon-2. Media is normalized without changing the source.

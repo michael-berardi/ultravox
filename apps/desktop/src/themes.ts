@@ -1,3 +1,5 @@
+import { getCurrentWindow } from "./lib/platform";
+import { titleBarTheme } from "./lib/titleBar";
 import { getSettings, onSettingsChanged, setThemeMaterial } from "./ipc";
 
 export type ThemeDefinition = {
@@ -123,6 +125,13 @@ export function applyTheme(themeId: string | null | undefined): void {
   const normalized = themeId === "frutiger-arrow" ? "frutiger-aero" : themeId;
   const id = normalized && KNOWN_THEME_IDS[normalized] ? normalized : DEFAULT_THEME;
   document.documentElement.dataset.theme = id;
+  // On the Mac the title bar is part of the page.
+  if (document.documentElement.dataset.chrome !== "traffic-lights") {
+    const [background] = RAW_THEMES.find((theme) => theme.id === id)!.swatch;
+    void getCurrentWindow().setTheme(titleBarTheme(background)).catch((error) =>
+      console.error("Failed to set the title bar's theme:", error),
+    );
+  }
   void setThemeMaterial(id).catch((error) =>
     console.error("Failed to set window material:", error),
   );

@@ -1,3 +1,4 @@
+extern void clack_free(void *);
 /* The thin layer between Clack and the system's libsqlite3. Connections and statements are named by numbers that are never
  * used twice, so a closed one is an error and not a dangling pointer. Each call holds the lock of its connection: threads that
  * share one wait for each other, and one that closes it does not free it under another. */
@@ -20,7 +21,7 @@ static int64_t last_id;
 static sqlite3_mutex *table_lock(void) { return sqlite3_mutex_alloc(SQLITE_MUTEX_STATIC_APP1); }
 
 static void set_str(Str *out, const char *p, size_t len) {
-    if (out->cap) free(out->data);
+    if (out->cap) clack_free(out->data);
     char *d = len ? malloc(len + 1) : NULL;
     if (!d) { out->data = ""; out->len = out->cap = 0; return; }
     memcpy(d, p, len);
@@ -297,7 +298,7 @@ int64_t clack_sq_column(int64_t h, int64_t s, int64_t i, int64_t *n, double *f, 
             uint8_t *copy = v ? malloc(len) : NULL;
             if (!copy) return -fail(msg, SQLITE_NOMEM, "out of memory");
             memcpy(copy, v, len);
-            free(blob->data);
+            clack_free(blob->data);
             blob->data = copy;
             blob->len = blob->cap = len;
         }

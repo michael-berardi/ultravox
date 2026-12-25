@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Builds UltraVox.app with ultravox-control in it.
+"""Builds UltraVox: UltraVox.app with ultravox-control in it, UltraVox.AppImage on Linux, or the setup program for Windows.
 
-    python3 -I tools/build.py [-o OUT] [--release] [--no-bundle] [--control-only] [--identifier ID] [--open-source] [--local-qa] [--skip-bridge]
+    python3 -I tools/build.py [-o OUT] [--release] [--no-bundle] [--control-only] [--identifier ID] [--open-source] [--local-qa] [--skip-bridge] [--windows]
     python3 -I tools/build.py --test-control
 
 Bezel makes a program of its own source and adds single files of the app. UltraVox is a tree of modules with packages, so this
@@ -10,7 +10,8 @@ names. Neither Bezel nor the repository is changed.
 
 A package does not see the features a program is built with, so they are settled here, in the copy that is built.
 
--o OUT            UltraVox.app; with --no-bundle or --control-only the program
+-o OUT            UltraVox.app, UltraVox.AppImage or UltraVox-setup.exe; with --no-bundle or --control-only the program
+--windows         for Windows x86_64, on a Mac or Linux with MinGW-w64 and NSIS
 --test-control    run the tests of control, which need the features settled as well
 --open-source     without UltraVox Pro; the public repository has nothing else
 --local-qa        a private test build: ULTRAVOX_QA_UPDATE_FEED may name an update feed on this Mac
@@ -27,7 +28,24 @@ REPO = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 import bridge, commands
 
-LIBRARIES = ("libphonon2_enc-macos-arm64.dylib", "libphonon2_tdt-macos-arm64.dylib")
+# The speech engine's libraries, and what Bezel makes. The Mac's are signed with the app; on the others they are resources, in
+# the folder that src/lib.clack names to the engine.
+LIBRARIES = {
+    "macos": ("libphonon2_enc-macos-arm64.dylib", "libphonon2_tdt-macos-arm64.dylib"),
+    "linux": ("libphonon2_enc-linux-x86_64.so", "libphonon2_tdt-linux-x86_64.so"),
+    "windows": ("phonon2_enc-windows-x64.dll", "phonon2_tdt-windows-x64.dll"),
+}
+# What the Mac has from the system is in the program elsewhere, with its licence.
+LICENSES = {
+    "libwhisper/whisper.cpp/LICENSE": "licenses/whisper.cpp.MIT.txt",
+    "clack/compat/reqwest/licenses/openssl.Apache-2.0.txt": "licenses/openssl.Apache-2.0.txt",
+    "clack/compat/reqwest/licenses/unicode.Unicode-3.0.txt": "licenses/unicode.Unicode-3.0.txt",
+    "native/vendor/opus/COPYING": "licenses/opus.BSD.txt",
+    "native/vendor/aac/LICENSE": "licenses/vo-aacenc.Apache-2.0.txt",
+}
+MADE = {"macos": "UltraVox.app", "linux": "UltraVox.AppImage", "windows": "UltraVox-setup.exe"}
+TARGETS = {"macos": [], "linux": ["--target", "x86_64-unknown-linux-gnu"], "windows": ["--target", "x86_64-pc-windows-gnu"]}
+ICON = "apps/desktop/macos/icons/icon.png"
 # Bezel writes these itself, from bezel.toml.
 BEZELS_KEYS = ("CFBundleIdentifier", "CFBundleExecutable", "CFBundleName", "CFBundleVersion", "CFBundleShortVersionString", "CFBundlePackageType",
                "CFBundleIconFile", "LSMinimumSystemVersion", "LSApplicationCategoryType", "NSHumanReadableCopyright")
@@ -60,6 +78,7 @@ def settle(text, features):
 def staged(to, features):
     """A copy of every package, side by side as in the repository."""
     copy(REPO / "native", to / "native")
+    (to / "libwhisper").symlink_to(REPO / "libwhisper")   # native names whisper.cpp's headers and archive there
     for name in ("app", "bridge", "compat", "control", "core", "desktop", "library"):
         copy(HERE.parent / name, to / "clack" / name)
     for project in (to / "clack").rglob("clack.toml"):
@@ -95,13 +114,21 @@ def script_hashes(page):
 def copy(source, target):
     target.parent.mkdir(parents=True, exist_ok=True)
     # -c shares the blocks on APFS, so this costs neither time nor space
-    subprocess.run(["/bin/cp", "-Rc", str(source), str(target)], check=True)
+    how = "-Rc" if sys.platform == "darwin" else "-R"
+    subprocess.run(["/bin/cp", how, str(source), str(target)], check=True)
 
 
-def settings(text, web, identifier):
+def settings(text, web, identifier, system="macos"):
     text = put(text, "script-src 'self'", "script-src 'self'" + script_hashes((web / "index.html").read_text()), "script-src in bezel.toml")
     if identifier:
         text = re.sub(r'^identifier = ".*"$', f'identifier = "{identifier}"', text, flags=re.M)
+    if system != "macos":
+        one = re.search(r'^identifier = "(.*)"$', text, flags=re.M).group(1)  # a second launch shows the window of the first
+        text = put(text, "[app]\n", f'[app]\nsingle_instance = "{one}"\n', "[app] in bezel.toml")
+        text = re.sub(r'^icon = ".*"$', f'icon = "{ICON}"', text, flags=re.M)
+        speech = "".join(f'"third_party/phonon2/{name}" = "phonon2/{name}"\n' for name in LIBRARIES[system])
+        speech += "".join(f'"{source}" = "{name}"\n' for source, name in LICENSES.items())
+        text = put(text, "[bundle.resources]\n", "[bundle.resources]\n" + speech, "[bundle.resources] in bezel.toml")
     return text
 
 
@@ -126,7 +153,7 @@ def finish(app, control, entitlements):
     identity = os.environ.get("BEZEL_SIGN_IDENTITY") or "-"
     folder = app / "Contents/Frameworks"
     folder.mkdir(exist_ok=True)
-    for name in LIBRARIES:
+    for name in LIBRARIES["macos"]:
         copy(REPO / "third_party/phonon2" / name, folder / name)
         sign(folder / name, identity)
     copy(control, app / "Contents/MacOS/ultravox-control")
@@ -158,12 +185,15 @@ def replace(made, out):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("-o", dest="out")
-    for flag in ("--release", "--no-bundle", "--control-only", "--test-control", "--open-source", "--local-qa", "--skip-bridge"):
+    for flag in ("--release", "--no-bundle", "--control-only", "--test-control", "--open-source", "--local-qa", "--skip-bridge", "--windows"):
         p.add_argument(flag, action="store_true")
     p.add_argument("--identifier")
     a = p.parse_args()
     if a.identifier and not re.fullmatch(r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+", a.identifier):
         stop("--identifier is like com.example.app")
+    system = "windows" if a.windows else {"darwin": "macos", "linux": "linux"}.get(sys.platform) or stop(f"cannot build on {sys.platform}")
+    if system != "macos" and (a.control_only or a.test_control):
+        stop("ultravox-control is part of the Mac app only")
     bezel = pathlib.Path(os.environ.get("BEZEL_SOURCE", "~/dev/bezel")).expanduser().resolve()
     clack = pathlib.Path(os.environ.get("CLACK", "~/dev/clack/build/clack")).expanduser().resolve()
     app = HERE.parent / "app"
@@ -176,13 +206,14 @@ def main():
             stop(f"missing {file}" + (" (pnpm --filter ultravox-desktop build makes it)" if file.name == "index.html" else ""))
     if commands.main([str(app)]):
         return 1
-    if not a.skip_bridge:
+    if system == "macos" and not a.skip_bridge:
         bridge.build()
     features = set() if a.open_source else set(commands.FEATURES)
     if a.local_qa:
         features.add("local-qa")
-    out = pathlib.Path(a.out or ("ultravox-control" if a.control_only else "ultravox" if a.no_bundle else "UltraVox.app")).resolve()
+    out = pathlib.Path(a.out or ("ultravox-control" if a.control_only else "ultravox" if a.no_bundle else MADE[system])).resolve()
     release = ["--release"] if a.release else []
+    bundled = not a.no_bundle
     with tempfile.TemporaryDirectory(prefix="ultravox-build-") as tmp:
         tmp = pathlib.Path(tmp).resolve()
         source = staged(tmp / "source", features)
@@ -192,7 +223,7 @@ def main():
             return subprocess.run([str(clack), "test"], cwd=source / "control").returncode
         control = tmp / "ultravox-control"
         minimum = bundle["minimum_macos"]
-        if not a.no_bundle:
+        if bundled and system == "macos":
             if subprocess.run([str(clack), "build", *release, "-o", str(control)], cwd=source / "control", env={**os.environ, "MACOSX_DEPLOYMENT_TARGET": minimum}).returncode:
                 return 1
             oldest(control, minimum)
@@ -203,17 +234,24 @@ def main():
         sdk(bezel, source, tomllib.loads((app / "clack.toml").read_text())["package"]["name"], tmp / "sdk")
         root = tmp / "app"
         root.mkdir()
-        files = [web, *config["native"]["clack_sources"], *([] if a.no_bundle else [bundle["icon"], bundle["entitlements"], *bundle["resources"]])]
+        config = tomllib.loads(settings(text, REPO / web, a.identifier, system))
+        bundle = config["bundle"]
+        files = [web, *config["native"]["clack_sources"], *([bundle["icon"], bundle["entitlements"], *bundle["resources"]] if bundled else [])]
         for f in files:
             copy(REPO / f, root / f)
-        if not a.no_bundle:
+        if bundled:
             info_plist(REPO / bundle["info_plist"], root / bundle["info_plist"])
-        (root / "bezel.toml").write_text(settings(text, root / web, a.identifier))
-        made = tmp / "UltraVox.app" if not a.no_bundle else out
-        run = [str(bezel / "build" / "bezel"), "build", *release, *(["--no-bundle"] if a.no_bundle else []), "-o", str(made), str(root)]
+        (root / "bezel.toml").write_text(settings(text, root / web, a.identifier, system))
+        made = tmp / MADE[system] if bundled else out
+        run = [str(bezel / "build" / "bezel"), "build", *TARGETS[system], *release, *([] if bundled else ["--no-bundle"]), "-o", str(made), str(root)]
         code = subprocess.run(run, env={**os.environ, "BEZEL_HOME": str(tmp / "sdk"), "CLACK": str(clack)}).returncode
-        if code or a.no_bundle:
+        if code or not bundled:
             return code
+        if system != "macos":
+            out.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(made, out)
+            print(out)
+            return 0
         oldest(made / "Contents/MacOS" / bundle["executable"], minimum)
         finish(made, control, REPO / bundle["entitlements"])
         replace(made, out)

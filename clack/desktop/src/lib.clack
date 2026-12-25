@@ -108,6 +108,11 @@ pub struct PackageInfo {
     pub version: String,
 }
 
+/// A folder that an environment variable names; one that is not absolute counts as none.
+fn folder(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).map(PathBuf::from).filter(|path| path.is_absolute())
+}
+
 pub struct PathResolver {
     seal: bool,
 }
@@ -123,20 +128,35 @@ impl PathResolver {
         Ok(PathBuf::from(dir))
     }
     pub fn home_dir(&self) -> Result<PathBuf, String> {
-        match std::env::var_os("HOME") {
-            Some(home) => Ok(PathBuf::from(home)),
-            None => Err("the home folder is not known".to_string()),
+        let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        folder(name).ok_or_else(|| "the home folder is not known".to_string())
+    }
+    /// The places that Tauri used on each system, where the saved data of earlier versions is.
+    #[cfg(target_os = "macos")]
+    pub fn app_data_dir(&self) -> Result<PathBuf, String> { self.own(self.home_dir()?.join("Library/Application Support")) }
+    #[cfg(target_os = "macos")]
+    pub fn app_cache_dir(&self) -> Result<PathBuf, String> { self.own(self.home_dir()?.join("Library/Caches")) }
+    #[cfg(target_os = "linux")]
+    pub fn app_data_dir(&self) -> Result<PathBuf, String> { self.own(self.or_home("XDG_DATA_HOME", ".local/share")?) }
+    #[cfg(target_os = "linux")]
+    pub fn app_cache_dir(&self) -> Result<PathBuf, String> { self.own(self.or_home("XDG_CACHE_HOME", ".cache")?) }
+    #[cfg(windows)]
+    pub fn app_data_dir(&self) -> Result<PathBuf, String> { self.own(self.or_home("APPDATA", "AppData/Roaming")?) }
+    #[cfg(windows)]
+    pub fn app_cache_dir(&self) -> Result<PathBuf, String> { self.own(self.or_home("LOCALAPPDATA", "AppData/Local")?) }
+    #[cfg(not(target_os = "macos"))]
+    fn or_home(&self, name: &str, below: &str) -> Result<PathBuf, String> {
+        match folder(name) {
+            Some(path) => Ok(path),
+            None => Ok(self.home_dir()?.join(below)),
         }
     }
-    /// Tauri's folder of this app for data, by its bundle id. Without a bundle there is none.
-    pub fn app_data_dir(&self) -> Result<PathBuf, String> { self.own("Library/Application Support") }
-    pub fn app_cache_dir(&self) -> Result<PathBuf, String> { self.own("Library/Caches") }
-    fn own(&self, below: &str) -> Result<PathBuf, String> {
+    fn own(&self, below: PathBuf) -> Result<PathBuf, String> {
         let id = identifier();
         if id == "" {
             return Err("the program is in no app, so it has no folder of its own".to_string());
         }
-        Ok(self.home_dir()?.join(below).join(id))
+        Ok(below.join(id))
     }
 }
 

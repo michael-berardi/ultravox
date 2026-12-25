@@ -1,3 +1,4 @@
+extern void clack_free(void *);
 /* Thin calls into the macOS system libraries: CommonCrypto (SHA-256, HMAC), getentropy and timingsafe_bcmp.
  * HKDF is the two steps of RFC 5869 over the system's HMAC; macOS has no public C function for it. */
 #define __STDC_WANT_LIB_EXT1__ 1
@@ -17,7 +18,7 @@ typedef struct { uint8_t *data; size_t len, cap, elem_size; } Vec;
 static uint8_t *room(Vec *out, size_t n) {
     uint8_t *p = malloc(n ? n : 1);
     if (!p) abort();
-    free(out->data);
+    clack_free(out->data);
     out->data = p;
     out->len = out->cap = n;
     out->elem_size = 1;

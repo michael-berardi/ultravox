@@ -917,6 +917,7 @@ fn formats_used_by_the_apps() {
     assert!(parse("2026-01-05x", "%Y-%m-%d").is_err());
 }
 
+#[cfg(unix)]
 #[test]
 fn daylight_saving() {
     std::env::set_var("TZ", "Europe/Berlin");
@@ -963,6 +964,7 @@ fn text_that_is_not_ascii() {
     assert_eq!(text_of(format_time(&from_unix(0), "\u{e9}%Y\u{e9}")), "\u{e9}1970\u{e9}");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_fixed_offset_stays_fixed() {
     std::env::set_var("TZ", "Europe/Berlin");
@@ -984,6 +986,7 @@ fn offsets_of(zone: &str, c: Option<Civil>) -> String {
 }
 
 // Expected values from Python's zoneinfo.
+#[cfg(unix)]
 #[test]
 fn edges_of_other_zones() {
     assert_eq!(offsets_of("Europe/Berlin", civil(2026, 3, 29, 1, 59, 59)), "3600");
@@ -1044,4 +1047,21 @@ fn edge_cases_and_bounds() {
     assert_eq!(to_rfc3339(&m30), "2026-07-01T12:00:00-01:01");
     let p29 = at_offset(&c, 3629);
     assert_eq!(to_rfc3339(&p29), "2026-07-01T12:00:00+01:00");
+}
+
+#[cfg(windows)]
+#[test]
+fn local_timezone_on_windows() {
+    let now = now_local();
+    assert!(since_ms(&now, &now_utc()) <= 0);
+    // Fixed offset stays fixed when moving across dates.
+    let t = parse_rfc3339("2026-03-28T12:00:00+01:00").unwrap();
+    assert_eq!(to_rfc3339(&add_ms(&t, days(2))), "2026-03-30T12:00:00+01:00");
+    // POSIX TZ rule works when TZ is set on Windows.
+    std::env::set_var("TZ", "UTC0");
+    let u = from_unix(1774800000);
+    let loc = to_local(&u);
+    assert_eq!(loc.offset, 0);
+    std::env::remove_var("TZ");
+    let _ = zone_name(&now_local());
 }

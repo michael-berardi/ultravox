@@ -10,6 +10,10 @@
 #include <dispatch/dispatch.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#elif defined(_WIN32)
+#include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 /* In the app Bezel defines these and the weak ones give way. Without Bezel, in
@@ -82,23 +86,50 @@ int64_t desktop_reject(int64_t t, ClackString why) { return bezel_ipc_reject((ui
 int64_t desktop_mode(void) { return bezel_bridge_mode(); }
 ClackString desktop_info(void) { return bezel_info(); }
 void desktop_quit(int64_t code) { bezel_quit((int)code); }
-/* The bundle's Resources folder, or without a bundle the program's own. */
+/* The bundle's Resources folder, or without a bundle the program's own. Bezel puts it in resources beside the program on
+ * Windows, and in ../share/resources in an AppImage. */
 ClackString desktop_resources(void) {
     char path[4096] = "";
 #ifdef __APPLE__
     CFURLRef url = CFBundleCopyResourcesDirectoryURL(CFBundleGetMainBundle());
     if (url && !CFURLGetFileSystemRepresentation(url, true, (UInt8 *)path, sizeof path)) *path = 0;
     if (url) CFRelease(url);
+#elif defined(_WIN32)
+    wchar_t wide[2048];
+    DWORD n = GetModuleFileNameW(NULL, wide, 2000);
+    while (n && wide[n - 1] != L'\\') n--;
+    if (n && n < 2000) {
+        wcscpy(wide + n, L"resources");
+        if (GetFileAttributesW(wide) == INVALID_FILE_ATTRIBUTES) wide[n - 1] = 0;
+        if (!WideCharToMultiByte(CP_UTF8, 0, wide, -1, path, sizeof path, NULL, NULL)) *path = 0;
+    }
+#else
+    ssize_t n = readlink("/proc/self/exe", path, sizeof path - 32);
+    while (n > 0 && path[n - 1] != '/') n--;
+    if (n > 0) {
+        strcpy(path + n, "../share/resources");
+        if (access(path, R_OK)) path[n > 1 ? n - 1 : 1] = 0;
+    } else *path = 0;
 #endif
     return clack_str_from_cstr(path);
 }
 
-/* The bundle id, and nothing for a program outside of a bundle. */
+/* The bundle id, and nothing for a program outside of a bundle. Elsewhere than on macOS Bezel writes it into the app. */
 ClackString desktop_identifier(void) {
     char id[256] = "";
 #ifdef __APPLE__
     CFStringRef of = CFBundleGetIdentifier(CFBundleGetMainBundle());
     if (of && !CFStringGetCString(of, id, sizeof id, kCFStringEncodingUTF8)) *id = 0;
+#else
+    static const char key[] = "\"identifier\":\"";
+    ClackString info = bezel_info();
+    const char *at = info.len ? strstr(info.data, key) : NULL;
+    if (at) {
+        at += sizeof key - 1;
+        size_t n = strcspn(at, "\"\\");
+        if (n < sizeof id) memcpy(id, at, n), id[n] = 0;
+    }
+    clack_str_drop(&info);
 #endif
     return clack_str_from_cstr(id);
 }

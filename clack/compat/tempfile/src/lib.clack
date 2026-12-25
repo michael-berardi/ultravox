@@ -2,29 +2,62 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+
+#[cfg(windows)]
+extern "C" {
+    #[axiom]
+    fn clk_tempfile_random(out: &mut Vec<u8>, n: i64) -> bool;
+}
 
 const LETTERS: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
 /// The crate says which file an error is about, and so does this. As there, such an error has a kind but no number.
 fn at(e: io::Error, path: &Path) -> io::Error { io::Error::new(e.kind(), format!("{} at path {:?}", e, path)) }
 
+#[cfg(unix)]
+fn random_middle(random: usize) -> io::Result<String> {
+    let letters = LETTERS.as_bytes();
+    let mut source = File::open("/dev/urandom")?;
+    let mut middle = String::new();
+    while middle.len() < random {
+        let mut one = [0u8; 1];
+        source.read_exact(&mut one)?;
+        // 248 is four times 62: every letter is as likely as the others.
+        if one[0] < 248 { middle.push(letters[(one[0] % 62) as usize] as char); }
+    }
+    Ok(middle)
+}
+
+#[cfg(windows)]
+fn random_middle(random: usize) -> io::Result<String> {
+    let letters = LETTERS.as_bytes();
+    let mut middle = String::new();
+    while middle.len() < random {
+        let mut buf: Vec<u8> = Vec::new();
+        let need = (random - middle.len()) * 2 + 8;
+        if !unsafe { clk_tempfile_random(&mut buf, need as i64) } {
+            return Err(io::Error::other("BCryptGenRandom failed"));
+        }
+        for b in buf {
+            if b < 248 {
+                middle.push(letters[(b % 62) as usize] as char);
+                if middle.len() == random { break; }
+            }
+        }
+    }
+    Ok(middle)
+}
+
 /// `make` with new names below `base`, until one is not taken.
 fn create<R>(base: &Path, start: &OsStr, end: &OsStr, random: usize, make: impl Fn(&Path) -> io::Result<R>) -> io::Result<R> {
     // An absolute path stays good when the current folder changes.
     let base: PathBuf = if base.is_absolute() { base.to_path_buf() } else { std::env::current_dir()?.join(base) };
-    let letters = LETTERS.as_bytes();
-    let mut source = File::open("/dev/urandom")?;
     let tries = if random == 0 { 1 } else { 65536 };
     for _ in 0..tries {
-        let mut middle = String::new();
-        while middle.len() < random {
-            let mut one = [0u8; 1];
-            source.read_exact(&mut one)?;
-            // 248 is four times 62: every letter is as likely as the others.
-            if one[0] < 248 { middle.push(letters[(one[0] % 62) as usize] as char); }
-        }
+        let middle = random_middle(random)?;
         let mut name: OsString = start.to_os_string();
         name.push(&middle);
         name.push(end);
@@ -37,15 +70,33 @@ fn create<R>(base: &Path, start: &OsStr, end: &OsStr, random: usize, make: impl 
     Err(at(io::Error::new(io::ErrorKind::AlreadyExists, "too many temporary files exist"), &base))
 }
 
+#[cfg(unix)]
+fn create_dir_private(path: &Path) -> io::Result<()> {
+    DirBuilder::new().mode(0o700).create(path)
+}
+#[cfg(windows)]
+fn create_dir_private(path: &Path) -> io::Result<()> {
+    DirBuilder::new().create(path)
+}
+
+#[cfg(unix)]
+fn create_file_private(path: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(path)
+}
+#[cfg(windows)]
+fn create_file_private(path: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).write(true).create_new(true).open(path)
+}
+
 fn make_dir(parent: &Path, start: &OsStr, end: &OsStr, random: usize) -> io::Result<TempDir> {
     create(parent, start, end, random, |path| {
-        DirBuilder::new().mode(0o700).create(path)?;
+        create_dir_private(path)?;
         Ok(TempDir { path: path.to_path_buf(), armed: true })
     })
 }
 fn make_file(parent: &Path, start: &OsStr, end: &OsStr, random: usize) -> io::Result<NamedTempFile> {
     create(parent, start, end, random, |path| {
-        let file = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(path)?;
+        let file = create_file_private(path)?;
         Ok(NamedTempFile { path: TempPath { path: path.to_path_buf(), armed: true }, file: file })
     })
 }

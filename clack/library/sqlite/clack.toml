@@ -1,9 +1,14 @@
 [package]
 name = "sqlite"
 version = "1.0.0"
-description = "SQLite on the system library: open, bound parameters, rows, cached statements, transactions, errors with SQLite codes."
+description = "SQLite: system library on macOS, pinned amalgamation on Linux and Windows."
 license = "Apache-2.0"
 
 [build]
 c_sources = ["c/sqlite_shim.c"]
-link_libs = ["sqlite3"]
+macos_link_libs = ["sqlite3"]
+linux_c_sources = ["vendor/sqlite3.c"]
+linux_c_flags = ["-Ivendor", "-DSQLITE_THREADSAFE=1", "-DSQLITE_ENABLE_FTS5", "-DSQLITE_DQS=0", "-Wno-unused-variable", "-Wno-unused-function", "-O2"]
+linux_link_libs = ["pthread", "dl", "m"]
+windows_c_sources = ["vendor/sqlite3.c"]
+windows_c_flags = ["-Ivendor", "-DSQLITE_THREADSAFE=1", "-DSQLITE_ENABLE_FTS5", "-DSQLITE_DQS=0", "-Wno-unused-variable", "-Wno-unused-function", "-O2"]

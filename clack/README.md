@@ -32,5 +32,5 @@ A hidden copy that cannot change anything; Bezel's guide lists the options. `--h
 
 - A package does not see the features a program is built with. `build.py` settles them in a copy of the source; `[features]` in `app/clack.toml` is only for `clack test`.
 - `#[command]` functions run on the main thread, `async fn` ones on a thread of their own.
-- One UltraVox per user is held by a lock file, not by Bezel's single instance, which would bring the window up when UltraTerm starts UltraVox in the background.
+- On the Mac one UltraVox per user is held by a lock file, not by Bezel's single instance, which would bring the window up when UltraTerm starts UltraVox in the background. On Windows and Linux it is Bezel's, and a second launch shows the window.
 - Without a certificate the app is signed for this Mac only and without the hardened runtime, which would refuse the speech engine's libraries.

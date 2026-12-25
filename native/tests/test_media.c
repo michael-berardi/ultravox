@@ -1,14 +1,17 @@
 /* Decoding and preparing audio, on the files in test/fixtures. */
 #include "../c/uv_internal.h"
 #include "check.h"
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
-static char dir[64], fixtures[1024];
+static char dir[700], fixtures[1024];
 typedef struct { uint8_t *p; size_t n; } Bytes;
 static const char *in_dir(const char *name) {
-    static char ring[8][256];
+    static char ring[8][800];
     static int at;
     char *out = ring[at++ % 8];
-    snprintf(out, 256, "%s/%s", dir, name);
+    snprintf(out, sizeof ring[0], "%s/%s", dir, name);
     return out;
 }
 static const char *fixture(const char *name) {
@@ -48,10 +51,9 @@ static void loud(const char *name, const Bytes w) {
 }
 static void good_wav(const char *name, const char *path) {
     Bytes w = load(path);
-    struct stat st;
     CHECK(w.n > 44 && !memcmp(w.p, "RIFF", 4) && get(w.p + 4, 4) == w.n - 8 && get(w.p + 20, 2) == 1 && get(w.p + 22, 2) == 1 && get(w.p + 24, 4) == 16000 && get(w.p + 34, 2) == 16 && get(w.p + 40, 4) == w.n - 44, "%s", name);
     loud(name, w);
-    CHECK(!stat(path, &st) && (st.st_mode & 0777) == 0600, "%s", name);
+    CHECK(only_mine(path), "%s", name);
     free(w.p);
 }
 static void decodes(const char *name) {
@@ -128,6 +130,13 @@ static void ogg_without_end_flag(void) {
         free(b.p);
     }
 }
+static int hard_link(const char *from, const char *to) {
+#ifdef _WIN32
+    return !CreateHardLinkA(to, from, NULL);
+#else
+    return link(from, to);
+#endif
+}
 static void never_overwrites(void) {
     Bytes b = load(fixture("speech.wav"));
     const char *from = save("source.wav", b.p, b.n), *to = save("existing.wav", "mine", 4);
@@ -135,7 +144,7 @@ static void never_overwrites(void) {
     CHECK(uv_decode_to_wav(from, from, &err) == -1 && same(from, b.p, b.n));
     CHECK(uv_decode_to_wav(from, to, &err) == -1 && same(to, "mine", 4) && same(from, b.p, b.n));
     unlink(to);
-    CHECK(!link(from, to) && uv_decode_to_wav(from, to, &err) == -1 && same(to, b.p, b.n) && same(from, b.p, b.n));
+    CHECK(!hard_link(from, to) && uv_decode_to_wav(from, to, &err) == -1 && same(to, b.p, b.n) && same(from, b.p, b.n));
     unlink(to), unlink(from), free(b.p);
 }
 static void malformed_wav(void) {
@@ -186,7 +195,7 @@ static void content_beats_extension(void) {
         if (!ready) continue;
         good_wav(names[i], ready);
         char file[1024], folder[1024];
-        strlcpy(file, ready, sizeof file), strlcpy(folder, ready, sizeof folder), *strrchr(folder, '/') = 0;
+        strlcpy(file, ready, sizeof file), strlcpy(folder, ready, sizeof folder), *uv_last_slash(folder) = 0;
         uv_release_audio(ready, from);
         CHECK(!exists(file) && (strlen(folder) < 20 || !strstr(folder, "ultravox") || !exists(folder)) && same(from, b.p, b.n), "%s", folder);
         unlink(from), free(b.p);
@@ -306,6 +315,21 @@ static void nonfinite_and_empty_input(void) {
 }
 
 /* Beyond the old tests: no damaged file may crash or hang the decoders. A sanitizer build makes this count. */
+/* What fuzzing found: a mark of iTunes at the very end of the header, and a length that no number holds. */
+static void crafted_movies(void) {
+    for (int which = 0; which < 2; which++) {
+        Bytes b = load("tests/fixtures/video.mov");
+        if (!which) memcpy(b.p + b.n - 82, "iTunSMPB", 8);          /* the header is the last thing in the file */
+        for (size_t i = 0; i + 24 < b.n; i++)
+            if (!which && !memcmp(b.p + i, "elst", 4)) b.p[i] = 'x';    /* the mark is asked for where there is no edit list */
+            else if (which && !memcmp(b.p + i, "stts", 4)) memset(b.p + i + 12, 0xff, 8), b.p[i + 11] = 1;
+        uv_error err = {0};
+        const char *from = save("crafted.mov", b.p, b.n), *to = in_dir("crafted.wav");
+        int64_t ms = uv_decode_to_wav(from, to, &err);
+        CHECK(ms >= 0 ? exists(to) : !exists(to) && *err.text, "crafted movie %d", which);
+        unlink(to), unlink(from), free(b.p);
+    }
+}
 static void damaged_files(void) {
     const char *names[] = {"speech.wav", "speech.mp3", "speech.m4a", "speech.mp4", "speech.flac", "speech.ogg", "speech.opus", "speech.webm"};
     uint32_t seed = 1;
@@ -333,11 +357,11 @@ static void damaged_files(void) {
 
 int main(int argc, char **argv) {
     snprintf(fixtures, sizeof fixtures, "%s", argc > 1 ? argv[1] : "../test/fixtures");
-    strcpy(dir, "/tmp/uv-media-XXXXXX"), mkdtemp(dir);
+    temp_dir(dir, sizeof dir, "media");
     TEST(decodes_wav); TEST(decodes_mp3); TEST(decodes_m4a_aac); TEST(decodes_mp4); TEST(decodes_flac); TEST(decodes_ogg_vorbis); TEST(decodes_whatsapp_opus); TEST(decodes_webm_opus); TEST(decodes_mov_and_mkv);
     TEST(rejects_garbage); TEST(rejects_missing_file); TEST(truncated_ogg); TEST(ogg_without_end_flag); TEST(never_overwrites); TEST(malformed_wav); TEST(nonfinite_wav); TEST(nonfinite_caf);
     TEST(content_beats_extension); TEST(ready_wav_is_used_as_is); TEST(decodes_wav_24_in_32); TEST(other_wav_is_converted); TEST(bad_input_is_named); TEST(silence_fails_before_the_model); TEST(nonfinite_and_empty_input);
-    TEST(damaged_files);
+    TEST(damaged_files); TEST(crafted_movies);
     rmdir(dir);
     CHECK(!exists(dir), "files left in %s", dir);
     return report("media");

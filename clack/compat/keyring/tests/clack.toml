@@ -6,5 +6,7 @@ version = "0.1.0"
 keyring = { path = ".." }
 
 [build]
-c_sources = ["c/no_dialogs.c"]
+macos_c_sources = ["c/no_dialogs.c"]
 macos_frameworks = ["Security"]
+windows_c_sources = ["c/win_verify.c"]
+windows_link_libs = ["advapi32"]

@@ -1,20 +1,11 @@
 /* Phonon-2 (Fermion Research, from NVIDIA Parakeet TDT 0.6B v3): log-mel features -> five-value encoder -> projector -> greedy
  * transducer decoder. The encoder and decoder are the two libraries in third_party/phonon2; this file loads the model for them,
  * runs the steps in between, and cuts long audio into windows. */
+#ifdef __clang__
 #pragma STDC FP_CONTRACT OFF
+#endif
 #include "uv_internal.h"
-#include <CommonCrypto/CommonDigest.h>
-#include <dispatch/dispatch.h>
-#include <dlfcn.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <limits.h>
-#include <mach-o/dyld.h>
 #include <math.h>
-#include <pthread.h>
-#include <sys/stat.h>
-#include <sys/sysctl.h>
-#include <unistd.h>
 
 enum { LAYERS = 24, D_MODEL = 1024, FF_DIM = 4096, HEADS = 8, KERNEL = 9, SUB_CHANNELS = 256, PROJ = 640, DURATIONS = 5, BLANK = 8192, MAX_SYMBOLS = 10, MATRICES = 11, VECTORS = 17 };
 #define MODEL_BYTES 177438361ll
@@ -40,10 +31,25 @@ static struct {
     int32_t (*tdt_decode)(H, const float *projected, int32_t frames, int32_t *ids, int32_t cap);
     bool ready;
 } api;
+/* Names and SHA-256 as in third_party/phonon2/SHA256SUMS.txt; tests/run.sh compares. HOMES: where a program has its own copies,
+ * from its folder. */
+#ifdef __APPLE__
 static const char *const LIBRARY[2] = {"libphonon2_enc-macos-arm64.dylib", "libphonon2_tdt-macos-arm64.dylib"};
-/* third_party/phonon2/SHA256SUMS.txt; tests/run.sh compares */
 static const char *const LIBRARY_SHA256[2] = {"7ca2c72b6d1b686608b3ab1370f8b317b9638e774ddfa854b33c7cdf6ca43e09", "7b2dfe0bc52d5ad6e68105e81290164261fc85ea240a88472698995b16cc83cf"};
-static char library_dir[PATH_MAX];
+static const char *const HOMES[] = {"../Frameworks"};
+#define HOME_TEXT "Contents/Frameworks"
+#elif defined _WIN32
+static const char *const LIBRARY[2] = {"phonon2_enc-windows-x64.dll", "phonon2_tdt-windows-x64.dll"};
+static const char *const LIBRARY_SHA256[2] = {"66c62e71db231202fd2cf3a9eb3a7fb0346eaab2cf021f37b626df041ea9d1fe", "dfb124f36840fb50f670c610aab75fd4288b80e4c14f04adb1daeb2a52aa6bef"};
+static const char *const HOMES[] = {"phonon2"};
+#define HOME_TEXT "the folder phonon2 beside the program"
+#else
+static const char *const LIBRARY[2] = {"libphonon2_enc-linux-x86_64.so", "libphonon2_tdt-linux-x86_64.so"};
+static const char *const LIBRARY_SHA256[2] = {"8b0beb8c7dc4e4239b4f3348b28750530739711e9204a411e8ff8eceeabe20a3", "3c0bea612b60c053865fbb6f315b39b481bc37f0429fa4608cdaed4d11d1b468"};
+static const char *const HOMES[] = {"phonon2", "../lib/ultravox/phonon2"};
+#define HOME_TEXT "the folder phonon2 beside the program or ../lib/ultravox/phonon2"
+#endif
+static char library_dir[UV_PATH];
 static pthread_mutex_t slot_lock = PTHREAD_MUTEX_INITIALIZER;   /* library_dir, api and the loaded engine */
 static pthread_mutex_t running = PTHREAD_MUTEX_INITIALIZER;     /* one decode at a time, whichever engine it uses */
 
@@ -54,56 +60,59 @@ void uv_speech_library_dir(const char *dir) {
 }
 
 static bool same_sha256(const char *path, const char *wanted) {
-    uint8_t block[65536], digest[CC_SHA256_DIGEST_LENGTH];
-    char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    uint8_t block[65536], digest[32];
+    char hex[65];
+    int fd = uv_open(path, O_RDONLY | O_CLOEXEC, 0);
     if (fd < 0) return false;
-    CC_SHA256_CTX ctx;
-    CC_SHA256_Init(&ctx);
+    uv_sha256 sum;
+    uv_sha256_begin(&sum);
     ssize_t n;
-    while ((n = read(fd, block, sizeof block)) > 0) CC_SHA256_Update(&ctx, block, (CC_LONG)n);
+    while ((n = read(fd, block, sizeof block)) > 0) uv_sha256_add(&sum, block, (size_t)n);
     close(fd);
-    CC_SHA256_Final(digest, &ctx);
-    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+    uv_sha256_end(&sum, digest);
+    for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
     return n == 0 && !strcmp(hex, wanted);
 }
 
-/* An app's own copies are signed with it, and the hardened runtime accepts no others. Links are resolved first:
- * ultravox-control on a PATH is a link into the app. */
-static bool library_paths(char out[2][PATH_MAX], uv_error *err) {
-    char exe[PATH_MAX], real[PATH_MAX];
-    uint32_t size = sizeof exe;
-    if (!_NSGetExecutablePath(exe, &size) && realpath(exe, real)) {
-        char *slash = strrchr(real, '/');
-        if (slash) *slash = 0;
-        bool both = true;
-        for (int i = 0; i < 2; i++) both = snprintf(out[i], PATH_MAX, "%s/../Frameworks/%s", real, LIBRARY[i]) < PATH_MAX && !access(out[i], R_OK) && both;
-        if (both) return true;
-    }
-    if (!*library_dir) return uv_fail(err, UV_ERR_NATIVE, "the app has no copy of %s in Contents/Frameworks", LIBRARY[0]);
+/* The program's own copies come first. On macOS they are signed with the app, which changes them, and the hardened runtime
+ * accepts no others; elsewhere their checksum counts like that of any other copy. */
+static bool library_paths(char out[2][UV_PATH], uv_error *err) {
+    char program[UV_PATH];
+    uv_stat st;
+    bool own = false;
+    if (uv_program_dir(program))
+        for (size_t h = 0; !own && h < sizeof HOMES / sizeof *HOMES; h++) {
+            own = true;
+            for (int i = 0; i < 2; i++) own = snprintf(out[i], UV_PATH, "%s/%s/%s", program, HOMES[h], LIBRARY[i]) < UV_PATH && !uv_stat_path(out[i], true, &st) && st.file && own;
+        }
+#ifdef __APPLE__
+    if (own) return true;
+#endif
+    if (!own && !*library_dir) return uv_fail(err, UV_ERR_NATIVE, "the app has no copy of %s in " HOME_TEXT, LIBRARY[0]);
     for (int i = 0; i < 2; i++) {
-        if (snprintf(out[i], PATH_MAX, "%s/%s", library_dir, LIBRARY[i]) >= PATH_MAX || access(out[i], R_OK)) return uv_fail(err, UV_ERR_NATIVE, "%s is missing", out[i]);
+        if (!own && (snprintf(out[i], UV_PATH, "%s/%s", library_dir, LIBRARY[i]) >= UV_PATH || uv_stat_path(out[i], true, &st))) return uv_fail(err, UV_ERR_NATIVE, "%s is missing", out[i]);
         if (!same_sha256(out[i], LIBRARY_SHA256[i])) return uv_fail(err, UV_ERR_NATIVE, "%s does not match its pinned sha256", out[i]);
     }
     return true;
 }
 
 static int32_t thread_count(void) {
-    int32_t n = 0;
-    size_t size = sizeof n;
-    if (!sysctlbyname("hw.perflevel0.logicalcpu", &n, &size, NULL, 0) && n > 0) return n;
-    n = (int32_t)sysconf(_SC_NPROCESSORS_ONLN);
-    return n >= 32 ? 16 : n >= 12 ? n / 2 : n > 0 ? n : 1;
+    bool fast;
+    int32_t n = uv_cores(&fast);
+    return fast ? n : n >= 32 ? 16 : n >= 12 ? n / 2 : n > 0 ? n : 1;
 }
 
 static bool load_api(uv_error *err) {
-    char path[2][PATH_MAX];
+    char path[2][UV_PATH], why[1024];
     if (api.ready) return true;
+#ifdef __x86_64__
+    if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma")) return uv_fail(err, UV_ERR_NATIVE, "Phonon-2 needs a processor with AVX2 (most since 2013); this one has none");
+#endif
     if (!library_paths(path, err)) return false;
     void *lib[2];
     for (int i = 0; i < 2; i++)
-        if (!(lib[i] = dlopen(path[i], RTLD_NOW | RTLD_LOCAL))) return uv_fail(err, UV_ERR_NATIVE, "load %s", dlerror());
-#define SYMBOL(l, name) if (!(*(void **)&api.name = dlsym(lib[l], "phonon2_" #name))) return uv_fail(err, UV_ERR_NATIVE, "symbol phonon2_" #name " is missing")
+        if (!(lib[i] = uv_library(path[i], why, sizeof why))) return uv_fail(err, UV_ERR_NATIVE, "load %s", why);
+#define SYMBOL(l, name) if (!(*(void **)&api.name = uv_symbol(lib[l], "phonon2_" #name))) return uv_fail(err, UV_ERR_NATIVE, "symbol phonon2_" #name " is missing")
     SYMBOL(0, cpu_abi_version); SYMBOL(0, enc_abi_version); SYMBOL(0, cpu_set_threads); SYMBOL(0, cpu_create);
     SYMBOL(0, cpu_destroy); SYMBOL(0, cpu_enable_onedot); SYMBOL(0, enc_create); SYMBOL(0, enc_set_subsampling);
     SYMBOL(0, enc_set_layer); SYMBOL(0, enc_out_len); SYMBOL(0, enc_forward); SYMBOL(0, enc_destroy);
@@ -199,7 +208,7 @@ static const char *next(const char *p) { p = space(skip(p)); return p && *p == '
 typedef struct {
     char name[96], kind[16];
     size_t rows, cols, total, size;
-    off_t at;
+    int64_t at;
     uint8_t *blob;                          /* as in the file; freed as soon as it is not needed */
     uint8_t *made;                          /* planes A and B, or widened integers, and then the row scales */
     const uint8_t *lo, *hi;                 /* half-precision row scales (integers have only `lo`) */
@@ -208,17 +217,19 @@ typedef struct {
 typedef struct { int fd; Record *records; size_t count; } Container;
 
 static float half(uint16_t bits) {
-    __fp16 h;
-    memcpy(&h, &bits, 2);
-    return (float)h;
+    uint32_t sign = (bits & 0x8000u) << 16, exponent = bits >> 10 & 31, fraction = bits & 1023;
+    float f;
+    if (!exponent) f = (float)fraction * 0x1p-24f;
+    uint32_t v = (exponent == 31 ? 255 : exponent + 112) << 23 | fraction << 13;
+    if (exponent) memcpy(&f, &v, 4);
+    return sign ? -f : f;
 }
 
 /* Five digits of base 3 per byte: 0, 1, 2 for -, zero, +. A bit per nonzero value says whether it has the row's large or small
  * magnitude. The engine wants two planes of 2-bit codes: the sign, and the sign only where the magnitude is large. */
 static uint16_t sign_of[256], large_of[256][32];
 static uint8_t nonzero_of[256];
-static void make_tables(void *unused) {
-    (void)unused;
+static void make_tables(void) {
     for (int x = 0; x < 256; x++) {
         int digit[5], v = x;
         for (int k = 0; k < 5; k++, v /= 3) digit[k] = v % 3, sign_of[x] |= (uint16_t)(digit[k] << 2 * k), nonzero_of[x] += digit[k] != 1;
@@ -228,8 +239,8 @@ static void make_tables(void *unused) {
 }
 
 static void five_value(Record *r) {
-    static dispatch_once_t once;
-    dispatch_once_f(&once, NULL, make_tables);
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, make_tables);
     size_t rows = r->rows, cols = r->cols, row_bytes = (cols + 4) / 5, trits = rows * row_bytes, tail = cols % 5, nonzero = 0;
     r->bad = true;
     if (cols % 4 || !cols || r->size < trits + 4 * rows) return;
@@ -294,7 +305,7 @@ static void unpack(void *ctx, size_t i) {
     Container *c = ctx;
     Record *r = &c->records[i];
     r->blob = uv_alloc(r->size);
-    if (pread(c->fd, r->blob, r->size, r->at) != (ssize_t)r->size) r->bad = true;
+    if (uv_pread(c->fd, r->blob, r->size, r->at) != (ssize_t)r->size) r->bad = true;
     else if (!strcmp(r->kind, "five_value")) five_value(r);
     else if (!strncmp(r->kind, "int", 3)) integers(r);
     else r->bad = strcmp(r->kind, "fp16") != 0;
@@ -308,12 +319,12 @@ static void close_container(Container *c) {
 }
 
 static char *read_text(const char *path, uv_error *err) {
-    struct stat st;
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    uv_stat st;
+    int fd = uv_open(path, O_RDONLY | O_CLOEXEC, 0);
     char *text = NULL;
-    if (fd >= 0 && !fstat(fd, &st) && st.st_size < 1 << 26) {
-        text = uv_alloc((size_t)st.st_size + 1);
-        if (read(fd, text, (size_t)st.st_size) != st.st_size) free(text), text = NULL;
+    if (fd >= 0 && !uv_stat_fd(fd, &st) && st.size < 1 << 26) {
+        text = uv_alloc((size_t)st.size + 1);
+        if (uv_pread(fd, text, (size_t)st.size, 0) != st.size) free(text), text = NULL;
     }
     if (!text) uv_fail(err, UV_ERR_MODEL, "%s: %s (os error %d)", path, strerror(errno), errno);
     if (fd >= 0) close(fd);
@@ -321,18 +332,18 @@ static char *read_text(const char *path, uv_error *err) {
 }
 
 static bool open_container(Container *c, const char *path, uv_error *err) {
-    struct stat st;
+    uv_stat st;
     uint64_t length = 0;
-    c->fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (c->fd < 0 || fstat(c->fd, &st) || pread(c->fd, &length, 8, 0) < 0) {
+    c->fd = uv_open(path, O_RDONLY | O_CLOEXEC, 0);
+    if (c->fd < 0 || uv_stat_fd(c->fd, &st) || uv_pread(c->fd, &length, 8, 0) < 0) {
         uv_fail(err, UV_ERR_MODEL, "%s: %s (os error %d)", path, strerror(errno), errno);
         if (c->fd >= 0) close(c->fd);
         return false;
     }
-    size_t size = (size_t)st.st_size;
+    size_t size = (size_t)st.size;
     char *json = NULL, format[64] = "";
     if (size > 8 && length <= size - 8 && length < 1 << 26) json = uv_alloc(length + 1);
-    if (!json || pread(c->fd, json, length, 8) != (ssize_t)length) {
+    if (!json || uv_pread(c->fd, json, length, 8) != (ssize_t)length) {
         free(json), close(c->fd);
         return uv_fail(err, UV_ERR_MODEL, "container header is damaged");
     }
@@ -359,13 +370,13 @@ static bool open_container(Container *c, const char *path, uv_error *err) {
             r->total *= n;
         }
         r->cols = r->rows ? r->total / r->rows : 0;
-        r->at = (off_t)at;
+        r->at = (int64_t)at;
         if (r->size > size - at) ok = uv_fail(err, UV_ERR_MODEL, "%s: the container is cut off", path);
         else at += r->size;
     }
     free(json);
     if (ok && at != size) ok = uv_fail(err, UV_ERR_MODEL, "container has trailing bytes");
-    if (ok) dispatch_apply_f(c->count, DISPATCH_APPLY_AUTO, c, unpack);
+    if (ok) uv_apply(c->count, c, unpack);
     close(c->fd);
     if (!ok) return false;
     for (size_t i = 0; i < c->count; i++)
@@ -400,7 +411,7 @@ static float *floats(Container *c, const char *name, size_t *count, uv_error *er
 /* ---- The engine ---- */
 
 typedef struct Engine {
-    char dir[PATH_MAX];
+    char dir[UV_PATH];
     Container model;                        /* the libraries keep pointers into it until they are destroyed */
     uv_mel *mel;
     H encoder, decoder, gemms[LAYERS * MATRICES];
@@ -438,7 +449,7 @@ static void destroy(Engine *e) {
 }
 
 static bool load_vocabulary(Engine *e, uv_error *err) {
-    char path[PATH_MAX];
+    char path[UV_PATH];
     snprintf(path, sizeof path, "%s/config.json", e->dir);
     char *json = read_text(path, err);
     if (!json) return false;
@@ -497,7 +508,7 @@ static bool load_matrices(Engine *e, uv_error *err) {
         if (!(p.records[i] = record(&e->model, "five_value", name, err))) return false;
     }
     pack(&p, 0);
-    dispatch_apply_f(PACKERS, DISPATCH_APPLY_AUTO, &p, pack_rest);
+    uv_apply(PACKERS, &p, pack_rest);
     for (int i = 0; i < LAYERS * MATRICES; i++)
         if (!e->gemms[i]) return uv_fail(err, UV_ERR_NATIVE, "phonon2_cpu_create failed for %s", p.records[i]->name);
     return true;
@@ -549,7 +560,7 @@ static bool load_decoder(Engine *e, uv_error *err) {
 }
 
 static Engine *load(const char *model_dir, uv_error *err) {
-    char path[PATH_MAX];
+    char path[UV_PATH];
     if (!load_api(err)) return NULL;
     Engine *e = uv_alloc(sizeof *e);
     strlcpy(e->dir, model_dir, sizeof e->dir);
@@ -707,7 +718,7 @@ void uv_speech_cancel(const char *id) {
     pthread_mutex_unlock(&cancel_lock);
 }
 
-static bool is_cancelled(const char *id, bool forget) {
+bool uv_is_cancelled(const char *id, bool forget) {
     if (!id) return false;
     pthread_mutex_lock(&cancel_lock);
     size_t i = 0;
@@ -722,12 +733,12 @@ static bool is_cancelled(const char *id, bool forget) {
 }
 
 bool uv_speech_installed(const char *models_dir) {
-    char path[PATH_MAX];
-    struct stat st;
+    char path[UV_PATH];
+    uv_stat st;
     snprintf(path, sizeof path, "%s/phonon-2/model.fermion", models_dir);
-    if (stat(path, &st) || st.st_size != MODEL_BYTES) return false;
+    if (uv_stat_path(path, true, &st) || st.size != MODEL_BYTES) return false;
     snprintf(path, sizeof path, "%s/phonon-2/config.json", models_dir);
-    return !stat(path, &st) && S_ISREG(st.st_mode);
+    return !uv_stat_path(path, true, &st) && st.file;
 }
 
 static void release(Engine *e) {
@@ -739,7 +750,7 @@ static void release(Engine *e) {
 
 /* The engine of this folder, loaded if need be, for the caller to release. */
 static Engine *engine_for(const char *models_dir, uv_error *err) {
-    char dir[PATH_MAX];
+    char dir[UV_PATH];
     snprintf(dir, sizeof dir, "%s/phonon-2", models_dir);
     pthread_mutex_lock(&slot_lock);
     Engine *e = slot, *old = NULL;
@@ -768,7 +779,7 @@ void uv_speech_unload(void) {
     if (e) release(e);
 }
 
-static float *read_audio(const char *path, size_t *count, uv_error *err) {
+float *uv_read_audio(const char *path, size_t *count, uv_error *err) {
     int16_t *samples;
     uv_error why;
     if (!uv_decode_samples(path, &samples, count, &why)) return uv_fail(err, UV_ERR_AUDIO, "%s", why.text), NULL;
@@ -780,8 +791,8 @@ static float *read_audio(const char *path, size_t *count, uv_error *err) {
 
 static char *transcribe(const char *models_dir, const char *path, const char *id, uv_error *err) {
     size_t count, *ends, length = 0;
-    if (is_cancelled(id, false)) return uv_fail(err, UV_ERR_CANCELLED, "transcription cancelled"), NULL;
-    float *audio = read_audio(path, &count, err);
+    if (uv_is_cancelled(id, false)) return uv_fail(err, UV_ERR_CANCELLED, "transcription cancelled"), NULL;
+    float *audio = uv_read_audio(path, &count, err);
     if (!audio) return NULL;
     Engine *e = NULL;
     if (peak_of(audio, count) < SILENCE) uv_fail(err, UV_ERR_AUDIO, "%s: no speech: the audio is silent (peak below -80 dBFS)", path);
@@ -795,7 +806,7 @@ static char *transcribe(const char *models_dir, const char *path, const char *id
     bool ok = true;
     pthread_mutex_lock(&running);
     for (size_t i = 0; ok && i < windows; start = ends[i++]) {
-        if (is_cancelled(id, false)) {
+        if (uv_is_cancelled(id, false)) {
             ok = uv_fail(err, UV_ERR_CANCELLED, "transcription cancelled");
             break;
         }
@@ -822,21 +833,20 @@ static char *transcribe(const char *models_dir, const char *path, const char *id
 
 char *uv_transcribe(const char *models_dir, const char *path, const char *id, uv_error *err) {
     char *text = transcribe(models_dir, path, id, err);
-    is_cancelled(id, true);   /* a request ends with the run it was for */
+    uv_is_cancelled(id, true);   /* a request ends with the run it was for */
     return text;
 }
 
 char *uv_explain_empty(const char *path) {
     size_t count;
     uv_error err;
-    char *text = NULL;
-    float *audio = read_audio(path, &count, &err);
+    float *audio = uv_read_audio(path, &count, &err);
     if (!audio) return strdup(err.text + strlen("Phonon-2 audio: "));
     double seconds = (double)((float)count / 16000.0f);
     float peak = peak_of(audio, count);
     free(audio);
-    int n = peak < SILENCE ? asprintf(&text, "the audio is silent (%.2fs, peak below -80 dBFS)", seconds)
-                           : asprintf(&text, "no speech was recognised in %.2fs of audio (peak %.1f dBFS), including after retrying with silence padded around it", seconds, (double)(20.0f * log10f(peak)));
-    if (n < 0) abort();
-    return text;
+    char text[200];
+    if (peak < SILENCE) snprintf(text, sizeof text, "the audio is silent (%.2fs, peak below -80 dBFS)", seconds);
+    else snprintf(text, sizeof text, "no speech was recognised in %.2fs of audio (peak %.1f dBFS), including after retrying with silence padded around it", seconds, (double)(20.0f * log10f(peak)));
+    return strdup(text);
 }

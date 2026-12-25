@@ -22,14 +22,14 @@ pub struct Keychain {
     pub file: String,
 }
 
-/// The user's default keychain, which is where the Rust `keyring` crate keeps its items.
+/// The user's default credential store, where the Rust `keyring` 3 crate keeps its items.
 pub fn login() -> Keychain {
     Keychain {
         own_file: false, file: String::new()
     }
 }
 
-/// The keychain in the file at `path`, and no other. It has to exist.
+/// The keychain in the file at `path`, and no other (macOS). It has to exist.
 pub fn at(path: &str) -> Keychain {
     Keychain {
         own_file: true, file: path.to_string()
@@ -41,6 +41,62 @@ pub fn wipe(secret: &mut Vec<u8>) {
     unsafe {
         clk_keychain_wipe(secret)
     };
+}
+
+/// Decodes UTF-8 bytes into a String; returns `None` if the bytes are not valid UTF-8.
+pub fn decode_utf8(bytes: &Vec<u8>) -> Option<String> {
+    let mut text = String::new();
+    let good = unsafe { clk_keychain_text(bytes, &mut text) };
+    if good { Some(text) } else { None }
+}
+
+/// Encodes UTF-8 text as UTF-16LE bytes (no NUL terminator), matching Rust `keyring` 3 on Windows.
+pub fn encode_utf16le(text: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for ch in text.chars() {
+        let code = ch as u32;
+        if code <= 0xFFFF {
+            out.push((code & 0xFF) as u8);
+            out.push(((code >> 8) & 0xFF) as u8);
+        } else {
+            let v = code - 0x10000;
+            let hi = 0xD800 + (v >> 10);
+            let lo = 0xDC00 + (v & 0x3FF);
+            out.push((hi & 0xFF) as u8);
+            out.push(((hi >> 8) & 0xFF) as u8);
+            out.push((lo & 0xFF) as u8);
+            out.push(((lo >> 8) & 0xFF) as u8);
+        }
+    }
+    out
+}
+
+/// Decodes UTF-16LE bytes (no NUL) into UTF-8 text; returns `None` on odd length or invalid surrogates.
+pub fn decode_utf16le(bytes: &[u8]) -> Option<String> {
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let u = (bytes[i] as u32) | ((bytes[i + 1] as u32) << 8);
+        i += 2;
+        if u >= 0xD800 && u <= 0xDBFF {
+            if i >= bytes.len() { return None; }
+            let lo = (bytes[i] as u32) | ((bytes[i + 1] as u32) << 8);
+            i += 2;
+            if lo < 0xDC00 || lo > 0xDFFF { return None; }
+            let cp = 0x10000 + (((u - 0xD800) << 10) | (lo - 0xDC00));
+            let Some(ch) = char::from_u32(cp) else { return None; };
+            out.push(ch);
+        } else if u >= 0xDC00 && u <= 0xDFFF {
+            return None;
+        } else {
+            let Some(ch) = char::from_u32(u) else { return None; };
+            out.push(ch);
+        }
+    }
+    Some(out)
 }
 
 fn problem(what: &str, service: &str, account: &str, status: i32) -> String {
@@ -67,7 +123,9 @@ impl Keychain {
         Ok(Some(out))
     }
 
-    /// The item as text, or `None` if there is no such item. An item that is not UTF-8 is an error.
+    /// The item as text, or `None` if there is no such item.
+    /// On Windows, passwords are stored as UTF-16LE (matching Rust `keyring` 3).
+    #[cfg(not(windows))]
     pub fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
         let found = self.get_secret(service, account)?;
         let Some(mut bytes) = found else {
@@ -84,6 +142,20 @@ impl Keychain {
         Ok(Some(text))
     }
 
+    #[cfg(windows)]
+    pub fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+        let found = self.get_secret(service, account)?;
+        let Some(mut bytes) = found else {
+            return Ok(None);
+        };
+        let decoded = decode_utf16le(&bytes);
+        wipe(&mut bytes);
+        match decoded {
+            Some(text) => Ok(Some(text)),
+            None => Err(format!("Keychain: '{}' for '{}' is not UTF-16LE text", service, account)),
+        }
+    }
+
     /// Makes the item, or replaces what it holds.
     pub fn set_secret(&self, service: &str, account: &str, secret: &Vec<u8>) -> Result<(), String> {
         let status = unsafe {
@@ -95,8 +167,17 @@ impl Keychain {
         Ok(())
     }
 
+    #[cfg(not(windows))]
     pub fn set(&self, service: &str, account: &str, password: &str) -> Result<(), String> {
         let mut bytes: Vec<u8> = password.bytes();
+        let done = self.set_secret(service, account, &bytes);
+        wipe(&mut bytes);
+        done
+    }
+
+    #[cfg(windows)]
+    pub fn set(&self, service: &str, account: &str, password: &str) -> Result<(), String> {
+        let mut bytes: Vec<u8> = encode_utf16le(password);
         let done = self.set_secret(service, account, &bytes);
         wipe(&mut bytes);
         done
@@ -137,7 +218,7 @@ pub fn set_secret(service: &str, account: &str, secret: &Vec<u8>) -> Result<(), 
     login().set_secret(service, account, secret)
 }
 
-// Runs every check on one keychain file that the test made, and says what was wrong.
+#[cfg(target_os = "macos")]
 fn check_temporary(path: &str, other: &str) -> Result<(), String> {
     let k = at(path);
     let service = "clack.keychain.test";
@@ -183,6 +264,7 @@ fn check_temporary(path: &str, other: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn items_in_a_temporary_keychain() {
     let name = format!("clack-keychain-test-{}.keychain-db", std::time::monotonic_ns());
@@ -197,12 +279,13 @@ fn items_in_a_temporary_keychain() {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn threads_path(stamp: i64) -> String {
     let name = format!("clack-keychain-threads-{}.keychain-db", stamp);
     std::path::join(std::env::temp_dir().as_str(), name.as_str())
 }
 
-// The number of saves that failed. Every thread makes the item, which another one may have made or deleted just before.
+#[cfg(target_os = "macos")]
 fn save_and_delete(stamp: i64) -> i64 {
     let k = at(threads_path(stamp).as_str());
     let mut failed: i64 = 0;
@@ -217,6 +300,7 @@ fn save_and_delete(stamp: i64) -> i64 {
     failed
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn threads_that_save_the_same_item() {
     let stamp = std::time::monotonic_ns();
@@ -228,6 +312,35 @@ fn threads_that_save_the_same_item() {
     std::process::run("/usr/bin/security", vec!["delete-keychain", path.as_str()], ".");
     assert!(!std::fs::exists(path.as_str()));
     assert_eq!(failed, 0);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn round_trip_in_system_store() {
+    let service = format!("clack.keychain.test.{}", std::time::monotonic_ns());
+    let k = login();
+    assert!(k.get("", "a").is_err());
+    assert!(k.get(service.as_str(), "").is_err());
+    assert!(k.delete("", "").is_err());
+    assert!(k.set("", "a", "x").is_err());
+    assert!(at("/no/such/keychain").get(service.as_str(), "a").is_err());
+    assert!(k.get(service.as_str(), "a").unwrap().is_none());
+    assert!(!k.delete(service.as_str(), "a").unwrap());
+    k.set(service.as_str(), "a", "first").unwrap();
+    k.set(service.as_str(), "a", "säcond ✓").unwrap();
+    k.set(service.as_str(), "b", "").unwrap();
+    assert_eq!(k.get(service.as_str(), "a").unwrap().unwrap(), "säcond ✓");
+    assert_eq!(k.get(service.as_str(), "b").unwrap().unwrap(), "");
+    let binary: Vec<u8> = vec![1, 255, 2, 128, 10];
+    k.set_secret(service.as_str(), "bin", &binary).unwrap();
+    let back = k.get_secret(service.as_str(), "bin").unwrap().unwrap();
+    assert_eq!(std::encoding::hex::encode(&back), "01ff02800a");
+    assert!(k.get(service.as_str(), "bin").is_err());
+    assert!(k.delete(service.as_str(), "a").unwrap());
+    assert!(k.get(service.as_str(), "a").unwrap().is_none());
+    assert!(k.get(service.as_str(), "b").unwrap().is_some());
+    assert!(k.delete(service.as_str(), "b").unwrap());
+    assert!(k.delete(service.as_str(), "bin").unwrap());
 }
 
 fn is_text(bytes: Vec<u8>) -> bool {
@@ -247,6 +360,15 @@ fn only_utf8_is_text() {
     assert!(!is_text(vec![0xf4, 0x90, 0x80, 0x80]));
     assert!(!is_text(vec![97, 0xe2, 0x82]));
     assert!(!is_text(vec![0x80]));
+}
+
+#[test]
+fn utf16le_round_trips() {
+    let sample = "säcond ✓ \u{1F600}";
+    let encoded = encode_utf16le(sample);
+    assert_eq!(decode_utf16le(&encoded), Some(sample.to_string()));
+    assert_eq!(decode_utf16le(&vec![0u8]), None);
+    assert_eq!(decode_utf16le(&vec![0x00, 0xD8]), None);
 }
 
 #[test]

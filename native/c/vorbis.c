@@ -1,10 +1,13 @@
 /* Vorbis decoding with the unchanged decoder of libvorbis 1.3.7 (see vendor/UPSTREAM.txt). Only the files a decoder needs are
  * here; the encoder functions they mention are the stubs below. A decoder calls only the empty ones, to clear encoder state
  * it never had. */
-#pragma clang diagnostic ignored "-Wall"
-#pragma clang diagnostic ignored "-Wextra"
-#pragma clang diagnostic ignored "-Wconversion"
-#pragma clang diagnostic ignored "-Wcomment"
+#pragma GCC diagnostic ignored "-Wall"
+#pragma GCC diagnostic ignored "-Wextra"
+#pragma GCC diagnostic ignored "-Wconversion"
+#pragma GCC diagnostic ignored "-Wcomment"
+#pragma GCC diagnostic ignored "-Wmisleading-indentation"
+#pragma GCC diagnostic ignored "-Wunused-but-set-variable"
+#include "vendor.h"
 #pragma GCC visibility push(hidden)
 #include "../vendor/libogg/src/bitwise.c"
 #undef BUFFER_INCREMENT
@@ -28,6 +31,7 @@
 
 #include "uv_internal.h"
 
+#pragma GCC diagnostic ignored "-Wunused-parameter"
 #define UNUSED(result, name, args) result name args { abort(); }
 void vorbis_bitrate_clear(bitrate_manager_state *bs) {}
 void drft_clear(drft_lookup *l) {}

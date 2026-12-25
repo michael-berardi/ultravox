@@ -11,7 +11,17 @@ mod retention;
 mod state;
 mod states;
 mod update;
+#[cfg(unix)]
 pub mod voice_ipc;
+/// The voice socket is for UltraTerm, which Windows does not have.
+#[cfg(not(unix))]
+pub mod voice_ipc {
+    use desktop::AppHandle;
+
+    pub fn start(_app: AppHandle) {}
+    pub fn cleanup_socket() {}
+    pub fn publish_voice_trigger(_combo: &str, _action: &str) -> bool { false }
+}
 
 /// Pro surface: the closed Pro module in official builds, the always-locked
 /// stub in the open-source build. Both files expose the same functions, so
@@ -87,6 +97,7 @@ fn chosen_in_tray(app: &AppHandle, id: &str) {
     }
 }
 
+#[cfg(target_os = "macos")]
 mod hotkey {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
@@ -322,13 +333,22 @@ fn open_meeting_reminder(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// One UltraVox per user, held by a lock that ends with the process. Bezel's own single instance would bring the first one's
+/// Global shortcuts are for the Mac so far.
+#[cfg(not(target_os = "macos"))]
+mod hotkey {
+    pub fn setup(_app: &desktop::AppHandle) {}
+    pub fn register(_config: &ultravox_core::AppConfig) {}
+}
+
+/// On the Mac: one UltraVox per user, held by a lock that ends with the process. Bezel's own single instance would bring the first one's
 /// window up, and a background bootstrap by UltraTerm must never do that. A second launch ends at once: the updater opens the
-/// new version only after the old process is gone, and the lock with it.
+/// new version only after the old process is gone, and the lock with it. On Windows and Linux Bezel does it, because there the
+/// second launch is how a user gets the window of the first one back.
+#[cfg(target_os = "macos")]
 fn acquire_instance_lock() -> bool {
-    use std::os::unix::io::AsRawFd;
     static LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
-    let dir = match voice_ipc::darwin_user_temp_dir() {
+    let dir = voice_ipc::darwin_user_temp_dir();
+    let dir = match dir {
         Some(dir) => dir,
         None => {
             eprintln!("no single-instance check: no temporary folder");
@@ -343,13 +363,14 @@ fn acquire_instance_lock() -> bool {
             return true;
         }
     };
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    if file.try_lock().is_err() {
         return false;
     }
     let _ = LOCK.set(file);
     true
 }
 
+#[cfg(target_os = "macos")]
 fn skips_instance_lock(args: &[String]) -> bool {
     args.iter()
         .skip(1)
@@ -357,6 +378,9 @@ fn skips_instance_lock(args: &[String]) -> bool {
 }
 
 /// Bezel asks this before it reads the command line: -1 goes on to the window, anything else ends the program with that code.
+#[cfg(not(target_os = "macos"))]
+pub fn early() -> i64 { -1 }
+#[cfg(target_os = "macos")]
 pub fn early() -> i64 {
     let args: Vec<String> = std::env::args().collect();
     if skips_instance_lock(&args) || desktop::identifier() == "" || acquire_instance_lock() {
@@ -377,6 +401,10 @@ pub fn run() -> i64 {
             if !test {
                 legacy_migration::run(app.handle());
             }
+            #[cfg(not(target_os = "macos"))]
+            if let Ok(folder) = app.handle().path().resource_dir() {
+                ultravox_core::phonon::set_library_dir(&folder.join("phonon2"));
+            }
             let state = AppState::new(app.handle().clone())
                 .map_err(|e| format!("failed to initialize app state: {e}"))?;
             app.manage(state);
@@ -392,6 +420,7 @@ pub fn run() -> i64 {
 
             hotkey::setup(app.handle());
             // Remove leftover Light/Pro edition bundles from pre-0.11 installs.
+            #[cfg(target_os = "macos")]
             std::thread::spawn(update::reconcile_legacy_editions);
             // Once this version has run for a minute: delete the previous
             // version's rollback copy and expired temporary leftovers.
@@ -430,7 +459,7 @@ pub fn window_event(window: String, event: String, json: String) -> i64 {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod early_tests {
     use super::skips_instance_lock;
 

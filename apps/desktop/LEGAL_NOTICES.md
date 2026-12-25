@@ -18,6 +18,7 @@ UltraVox includes or depends on the following open-source projects:
 - [voice-glow](https://libraries.dev/voice), version 0.3.0: MIT License; Copyright (c) 2026, Jakub Antalik. The complete notice is bundled in `licenses/voice-glow.MIT.txt`.
 - [libogg and libvorbis](https://xiph.org), [zstd](https://github.com/facebook/zstd): BSD 3-Clause License
 - [nestegg](https://github.com/mozilla/nestegg), [libsodium](https://libsodium.org): ISC License
+- On Windows and Linux also: [whisper.cpp](https://github.com/ggml-org/whisper.cpp): MIT License; [OpenSSL](https://www.openssl.org): Apache License 2.0; [Opus](https://opus-codec.org): BSD 3-Clause License; tables from [vo-aacenc](https://github.com/mstorsjo/vo-aacenc): Apache License 2.0; [Unicode](https://www.unicode.org) data: Unicode License v3; [dr_mp3](https://github.com/mackron/dr_libs) and [SQLite](https://sqlite.org): public domain
 - [Clack](https://github.com/michael-berardi/clack) and [Bezel](https://github.com/michael-berardi/bezel): Apache License 2.0
 
 The full texts are bundled in `licenses/`.

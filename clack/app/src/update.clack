@@ -1058,6 +1058,7 @@ fn verify_notarization(app: &Path) -> Result<(), String> {
         "Failed to verify the update's notarization. {last_error} No valid stapled ticket found either."
     ))
 }
+/// The download must have the SHA-256 that was published beside it.
 fn verify_checksum(archive: &Path, checksum: &Path) -> Result<(), String> {
     let sidecar = fs::read_to_string(checksum)
         .map_err(|error| format!("Failed to read update checksum: {error}"))?;
@@ -1069,17 +1070,8 @@ fn verify_checksum(archive: &Path, checksum: &Path) -> Result<(), String> {
     if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("Update checksum file is invalid.".to_string());
     }
-    let archive_arg = archive.to_string_lossy().into_owned();
-    let output = command_output(
-        "/usr/bin/shasum",
-        &["-a", "256", archive_arg.as_str()],
-        "calculate the update checksum",
-    )?;
-    let actual = output
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let actual = ultravox_core::phonon::sha256_file(archive)
+        .map_err(|error| format!("Failed to calculate the update checksum: {error}"))?;
     if actual != expected {
         return Err("Update archive failed its SHA-256 checksum.".to_string());
     }
@@ -1246,7 +1238,7 @@ pub async fn install(app: AppHandle, info: UpdateInfo) -> Result<(), String> {
     match std::env::consts::OS {
         "macos" => install_macos(app, &info).await,
         "linux" => install_linux(app, &info).await,
-        "windows" => install_windows(app, &info),
+        "windows" => install_windows(app, &info).await,
         other => Err(format!(
             "Automatic updates are unavailable on {other}; download releases manually."
         )),
@@ -1470,53 +1462,57 @@ async fn schedule_macos(app: Option<&AppHandle>, info: &UpdateInfo, required_ide
 
 // Linux ------------------------------------------------------------------
 
+/// Waits for the old version to end (one instance runs at a time), starts the new one and watches it for a moment. When it
+/// does not start, the previous version comes back and is started again.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const LINUX_HELPER: &str = r#"
+pid="$1"; target="$2"; previous="$3"
+while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
+"$target" &
+new=$!
+tries=0
+while [ "$tries" -lt 25 ]; do
+  if ! kill -0 "$new" 2>/dev/null; then
+    wait "$new" && exit 0
+    mv -f "$previous" "$target" || exit 1
+    exec "$target"
+  fi
+  sleep 0.2
+  tries=$((tries + 1))
+done
+"#;
+
 #[cfg(target_os = "linux")]
 async fn install_linux(app: AppHandle, info: &UpdateInfo) -> Result<(), String> {
     let running = std::env::var_os("APPIMAGE")
         .map(PathBuf::from)
         .filter(|path| path.exists())
         .ok_or_else(|| {
-            "Updates require running an installed UltraVox AppImage; deb/rpm installs update through your package manager.".to_string()
+            "Updates require running the UltraVox AppImage; another kind of install updates through your package manager.".to_string()
         })?;
     // The guard removes the staging folder on every exit path.
-    let (staging, artifact, checksum) = fetch_platform_artifact(info).await?;
-    let hash_output = command_output(
-        "/usr/bin/sha256sum",
-        &[artifact.to_string_lossy().as_ref()],
-        "hash the update artifact",
-    )?;
-    let actual = hash_output.split_whitespace().next().unwrap_or_default();
-    let expected = fs::read_to_string(&checksum)
-        .map_err(|error| format!("Failed to read update checksum: {error}"))?
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if actual != expected || actual.len() != 64 {
-        return Err("Update artifact failed its SHA-256 checksum.".to_string());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&artifact, fs::Permissions::from_mode(0o755))
-            .map_err(|error| format!("Failed to mark the update executable: {error}"))?;
-    }
-    // Atomic replacement: the old image stays as `.previous` only until the
-    // new version has run for a while (see `remove_rollback_copies`).
+    let (_staging, artifact, checksum) = fetch_platform_artifact(info).await?;
+    verify_checksum(&artifact, &checksum)?;
+    // A recording may have started while the update downloaded.
+    ensure_idle(&app).await?;
     let previous = previous_appimage(&running);
-    let _ = fs::remove_file(&previous);
-    fs::rename(&running, &previous)
-        .map_err(|error| format!("Failed to back up the running AppImage: {error}"))?;
-    if fs::rename(&artifact, &running).is_err() {
-        rollback_previous(&previous, &running)?;
-        return Err("Failed to install the downloaded AppImage.".to_string());
+    replace_appimage(&artifact, &running, &previous)?;
+    let mut helper = Command::new("/bin/sh");
+    helper
+        .arg("-c")
+        .arg(LINUX_HELPER)
+        .arg("ultravox-update")
+        .arg(process::id().to_string())
+        .arg(&running)
+        .arg(&previous);
+    // These name the mounted image of the version that is about to end.
+    for name in ["APPDIR", "APPIMAGE", "ARGV0", "LD_LIBRARY_PATH", "BEZEL_RESOURCE_DIR"] {
+        helper.env_remove(name);
     }
-    if let Err(error) = spawn_replacement(running.clone()) {
-        // rename replaces the new image atomically with the kept one.
+    if let Err(error) = helper.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
         rollback_previous(&previous, &running)?;
-        return Err(error);
+        return Err(format!("Failed to relaunch the updated app: {error}"));
     }
-    drop(staging);
     app.exit(0);
     Ok(())
 }
@@ -1526,12 +1522,36 @@ async fn install_linux(_app: AppHandle, _info: &UpdateInfo) -> Result<(), String
     unreachable!("Linux updates dispatch only on Linux")
 }
 
-#[cfg(target_os = "linux")]
-fn spawn_replacement(target: PathBuf) -> Result<(), String> {
-    process::Command::new(target)
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| format!("Failed to relaunch the updated app: {error}"))
+/// Puts the new image in the place of the running one, which stays as `.previous` until the new version has run for a while
+/// (see `remove_rollback_copies`). The download may be on another disk, so it is copied beside its target first; the last
+/// step is one rename, and at no moment is there no app.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn replace_appimage(artifact: &Path, running: &Path, previous: &Path) -> Result<(), String> {
+    let fresh = running.with_file_name(format!(".UltraVox.new-{}", process::id()));
+    let result = place_appimage(artifact, running, previous, &fresh);
+    if result.is_err() {
+        let _ = fs::remove_file(&fresh);
+    }
+    result
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn place_appimage(artifact: &Path, running: &Path, previous: &Path, fresh: &Path) -> Result<(), String> {
+    fs::copy(artifact, fresh)
+        .map_err(|error| format!("Failed to write the update beside {}: {error}", running.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(fresh, fs::Permissions::from_mode(0o755))
+            .map_err(|error| format!("Failed to mark the update executable: {error}"))?;
+    }
+    fs::File::open(fresh)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| format!("Failed to save the update: {error}"))?;
+    let _ = fs::remove_file(previous);
+    fs::copy(running, previous)
+        .map_err(|error| format!("Failed to back up the running AppImage: {error}"))?;
+    fs::rename(fresh, running).map_err(|error| format!("Failed to install the downloaded AppImage: {error}"))
 }
 
 /// The one rollback copy kept beside a replaced AppImage.
@@ -1574,6 +1594,19 @@ fn remove_rollback_bundles_in(dir: &Path) -> usize {
         .count()
 }
 
+/// Removes what a finished update left in the user's temporary folder.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn remove_staging_in(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with("ultravox-update-") {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// How long this version runs before the previous version's rollback copy is
 /// deleted. The install helper finishes its health check well before this.
 #[cfg_attr(feature = "mirror-debug", allow(dead_code))]
@@ -1596,59 +1629,34 @@ pub fn remove_rollback_copies() {
     if let Some(appimage) = std::env::var_os("APPIMAGE").map(PathBuf::from) {
         let _ = fs::remove_file(previous_appimage(&appimage));
     }
+    #[cfg(target_os = "windows")]
+    remove_staging_in(&std::env::temp_dir());
 }
 
 // Windows ----------------------------------------------------------------
 
+/// The published setup program, silent: it waits for this process to end, replaces the app and starts it again (/LAUNCH).
+/// It cannot remove itself while it runs, so its folder goes with the rollback copies.
 #[cfg(target_os = "windows")]
-fn install_windows(app: AppHandle, info: &UpdateInfo) -> Result<(), String> {
-    // NSIS silent install. Verification uses the published immutable SHA-256;
-    // Authenticode is additionally enforced when the vendor certificate signs
-    // the installer once provisioned.
-    let (staging, artifact, checksum) =
-        desktop::async_runtime::block_on(fetch_platform_artifact(info))?;
-    let script = format!(
-        r#"$ErrorActionPreference='Stop'
-$actual=(Get-FileHash -Algorithm SHA256 '{artifact}').Hash.ToLowerInvariant()
-$expected=('{checksum}')
-if ($actual -ne $expected.TrimEnd()) {{ exit 4 }}
-$sig=Get-AuthenticodeSignature '{artifact}'
-if ($sig.Status -eq 'HashMismatch' -or $sig.Status -eq 'NotTrusted') {{ exit 5 }}
-$p=Start-Process -FilePath '{artifact}' -ArgumentList '/S' -Wait -PassThru
-exit $p.ExitCode"#,
-        artifact = artifact.to_string_lossy(),
-        checksum = fs::read_to_string(&checksum)
-            .map_err(|e| e.to_string())?
-            .split_whitespace()
-            .next()
-            .unwrap_or_default(),
-    );
-    let result = process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            &script,
-        ])
+async fn install_windows(app: AppHandle, info: &UpdateInfo) -> Result<(), String> {
+    let (staging, artifact, checksum) = fetch_platform_artifact(info).await?;
+    verify_checksum(&artifact, &checksum)?;
+    // A recording may have started while the update downloaded.
+    ensure_idle(&app).await?;
+    Command::new(&artifact)
+        .args(["/S", "/LAUNCH"])
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
+        .spawn()
         .map_err(|error| format!("Failed to launch the update installer: {error}"))?;
-    let code = result.code().unwrap_or(-1);
-    drop(staging);
-    match code {
-        0 => {}
-        4 => return Err("Windows update failed its SHA-256 checksum.".to_string()),
-        5 => return Err("Windows update failed signature validation.".to_string()),
-        n => return Err(format!("Windows update installer exited with code {n}.")),
-    }
+    staging.keep();
     app.exit(0);
     Ok(())
 }
 
 #[cfg(not(target_os = "windows"))]
-fn install_windows(_app: AppHandle, _info: &UpdateInfo) -> Result<(), String> {
+async fn install_windows(_app: AppHandle, _info: &UpdateInfo) -> Result<(), String> {
     unreachable!("Windows updates dispatch only on Windows")
 }
 
@@ -2319,7 +2327,63 @@ mod tests {
         assert!(INSTALL_HELPER.contains(r#"backup_app="$4""#));
     }
 
-    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_appimage_is_replaced_in_one_step_and_comes_back() {
+        let root = tempfile::tempdir().unwrap();
+        let running = root.path().join("UltraVox.AppImage");
+        let previous = previous_appimage(&running);
+        let artifact = root.path().join("download");
+        fs::write(&running, "old").unwrap();
+        // Without a download the running app stays as it is, and nothing is left behind.
+        assert!(replace_appimage(&artifact, &running, &previous).is_err());
+        assert_eq!(fs::read_to_string(&running).unwrap(), "old");
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+        fs::write(&artifact, "new").unwrap();
+        replace_appimage(&artifact, &running, &previous).unwrap();
+        assert_eq!(fs::read_to_string(&running).unwrap(), "new");
+        assert_eq!(fs::read_to_string(&previous).unwrap(), "old");
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 3);
+        rollback_previous(&previous, &running).unwrap();
+        assert_eq!(fs::read_to_string(&running).unwrap(), "old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_appimage_that_does_not_start_gives_way_to_the_previous_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("UltraVox.AppImage");
+        let previous = previous_appimage(&target);
+        let said = root.path().join("said");
+        let write = |path: &Path, name: &str, code: i32| {
+            fs::write(path, format!("#!/bin/sh\necho {name} >> '{}'\nexit {code}\n", said.display())).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        for (code, expected) in [(1, "new\nold\n"), (0, "new\n")] {
+            let _ = fs::remove_file(&said);
+            write(&target, "new", code);
+            write(&previous, "old", 0);
+            // The process that ends: one that is already gone.
+            let mut gone = Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().unwrap();
+            let pid = gone.id();
+            gone.wait().unwrap();
+            let status = Command::new("/bin/sh").arg("-c").arg(LINUX_HELPER).arg("ultravox-update").arg(pid.to_string()).arg(&target).arg(&previous).status().unwrap();
+            assert!(status.success());
+            assert_eq!(fs::read_to_string(&said).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn finished_update_folders_are_removed_and_nothing_else() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("ultravox-update-1")).unwrap();
+        fs::write(root.path().join("ultravox-update-1/setup.exe"), "x").unwrap();
+        fs::create_dir(root.path().join("other")).unwrap();
+        remove_staging_in(root.path());
+        assert!(!root.path().join("ultravox-update-1").exists());
+        assert!(root.path().join("other").exists());
+    }
+
     #[test]
     fn checksum_mismatch_refuses_the_candidate_archive() {
         let root = tempfile::tempdir().unwrap();
@@ -2331,8 +2395,8 @@ mod tests {
             verify_checksum(&archive, &checksum).unwrap_err(),
             "Update archive failed its SHA-256 checksum."
         );
-        let actual = command_output("/usr/bin/shasum", &["-a", "256", archive.to_string_lossy().as_ref()], "hash the fixture").unwrap();
-        let actual = actual.split_whitespace().next().unwrap().to_string();
+        // printf candidate | shasum -a 256
+        let actual = "dda18a0e21ae47c53b4309434cbc02ae8bf764fa83a6defbb719431242722aa7";
         fs::write(&checksum, format!("{actual}  UltraVox-macos-arm64.zip\n")).unwrap();
         assert!(verify_checksum(&archive, &checksum).is_ok());
     }

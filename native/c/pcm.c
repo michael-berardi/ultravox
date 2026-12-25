@@ -1,11 +1,10 @@
 /* Samples: errors, the streaming resampler, the level meter, and WAV files in and out. */
+#ifdef __clang__
 #pragma STDC FP_CONTRACT OFF
+#endif
 #include "uv_internal.h"
-#include <errno.h>
 #include <math.h>
 #include <stdarg.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 void uv_free(void *p) { free(p); }
 
@@ -15,7 +14,7 @@ bool uv_fail(uv_error *err, int code, const char *format, ...) {
         [UV_ERR_DEVICE] = "audio device error: ", [UV_ERR_STARTUP] = "audio startup error: ", [UV_ERR_STREAM] = "audio stream error: ",
         [UV_ERR_FORMAT] = "audio format error: ", [UV_ERR_IO] = "IO error: ", [UV_ERR_UNSUPPORTED] = "Phonon-2 is not supported here: ",
         [UV_ERR_MODEL] = "Phonon-2 model problem: ", [UV_ERR_NATIVE] = "Phonon-2 native engine: ", [UV_ERR_AUDIO] = "Phonon-2 audio: ",
-        [UV_ERR_DOWNLOAD] = "", [UV_ERR_CANCELLED] = "",
+        [UV_ERR_DOWNLOAD] = "", [UV_ERR_CANCELLED] = "", [UV_ERR_WHISPER] = "",
     };
     const char *kind = kinds[code] ? kinds[code] : "";
     char text[sizeof err->text];   /* the arguments may point into err */
@@ -60,6 +59,7 @@ void uv_resampler_free(uv_resampler *r) {
 }
 
 static bool flush(uv_resampler *r, bool last, uv_emit emit, void *ctx, uv_error *err) {
+    if (!r->from) return true;                  /* no audio came at all, so there never was a rate */
     uint64_t wanted = (uint64_t)((unsigned __int128)r->in * r->to / r->from);
     float block[BLOCK];
     double from = (double)r->from, to = (double)r->to;
@@ -204,9 +204,9 @@ bool uv_wav_end(uv_wav *w, uv_error *err) {
     if (!write_all(w->fd, w->buffer, w->used, err)) return false;
     w->used = 0;
     put32(size, (uint32_t)w->bytes + header - 8);
-    if (pwrite(w->fd, size, 4, 4) == 4) {
+    if (uv_pwrite(w->fd, size, 4, 4) == 4) {
         put32(size, (uint32_t)w->bytes);
-        if (pwrite(w->fd, size, 4, header - 4) == 4) return true;
+        if (uv_pwrite(w->fd, size, 4, header - 4) == 4) return true;
     }
     return uv_fail(err, UV_ERR_FORMAT, "wav finalize: %s (os error %d)", strerror(errno), errno);
 }
@@ -216,7 +216,7 @@ bool uv_wav_end(uv_wav *w, uv_error *err) {
 /* What a WAV file must be to be read as it is. */
 static int read_format(int fd, int64_t at, uint32_t size, uv_wav_info *w, uv_error *err) {
     uint8_t f[40] = {0};
-    if (pread(fd, f, size < 40 ? size : 40, at) < 16) BAD("incomplete format chunk");
+    if (uv_pread(fd, f, size < 40 ? size : 40, at) < 16) BAD("incomplete format chunk");
     uint32_t tag = get16(f), align = get16(f + 12), bits = get16(f + 14);
     w->channels = get16(f + 2), w->rate = get32(f + 4), w->is_float = false;
     if (!align) BAD("zero sample-frame alignment");
@@ -247,17 +247,17 @@ static int read_format(int fd, int64_t at, uint32_t size, uv_wav_info *w, uv_err
 
 int uv_wav_check(int fd, uv_wav_info *w, uv_error *err) {
     uint8_t h[12];
-    struct stat st;
+    uv_stat st;
     *w = (uv_wav_info){0};
-    ssize_t got = pread(fd, h, 12, 0);
-    if (got < 0 || fstat(fd, &st)) return uv_fail_errno(err, errno), -1;
+    ssize_t got = uv_pread(fd, h, 12, 0);
+    if (got < 0 || uv_stat_fd(fd, &st)) return uv_fail_errno(err, errno), -1;
     if (got < 4 || memcmp(h, "RIFF", 4)) return 0;
     if (got < 12 || memcmp(h + 8, "WAVE", 4)) BAD("missing WAVE header");
     int64_t end = (int64_t)get32(h + 4) + 8, at = 12;
-    if (end != st.st_size || end < 12) BAD("RIFF size does not match file length");
+    if (end != st.size || end < 12) BAD("RIFF size does not match file length");
     while (at < end) {
         if (end - at < 8) BAD("truncated chunk header");
-        if (pread(fd, h, 8, at) != 8) BAD("truncated chunk header");
+        if (uv_pread(fd, h, 8, at) != 8) BAD("truncated chunk header");
         uint32_t size = get32(h + 4);
         int64_t next = at + 8 + size + (size & 1);
         if (next > end) BAD("truncated chunk data");
@@ -278,7 +278,7 @@ int uv_wav_check(int fd, uv_wav_info *w, uv_error *err) {
         float block[16384];
         for (uint64_t done = 0; done < w->samples;) {
             size_t n = w->samples - done < 16384 ? (size_t)(w->samples - done) : 16384;
-            if (pread(fd, block, n * 4, w->offset + (int64_t)done * 4) != (ssize_t)(n * 4)) BAD("truncated sample data");
+            if (uv_pread(fd, block, n * 4, w->offset + (int64_t)done * 4) != (ssize_t)(n * 4)) BAD("truncated sample data");
             float check = 0;
             for (size_t i = 0; i < n; i++) check += block[i] * 0.0f;
             if (check != 0) BAD("audio contains non-finite samples");

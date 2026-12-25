@@ -1,0 +1,21 @@
+Upstream: OpenSSL 3.5.10 (3.5 LTS), Apache-2.0 licence
+Origin:   https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz
+Archive SHA-256: 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
+
+Built statically for Linux x86_64 and Windows x86_64 by scripts/build_openssl.py
+with TLS 1.2+ only (SSLv3/TLS 1.0/TLS 1.1/legacy disabled) and OpenSSL 3.5's
+default hybrid post-quantum key exchange (X25519MLKEM768 first).
+
+Upstream: Unicode 16.0.0 UCD / IDNA UTS #46 tables, Unicode-3.0 licence
+Origin:   https://www.unicode.org/Public/idna/16.0.0/IdnaMappingTable.txt
+          https://www.unicode.org/Public/16.0.0/ucd/UnicodeData.txt
+          https://www.unicode.org/Public/16.0.0/ucd/CompositionExclusions.txt
+          https://www.unicode.org/Public/16.0.0/ucd/extracted/DerivedBidiClass.txt
+          https://www.unicode.org/Public/16.0.0/ucd/extracted/DerivedJoiningType.txt
+SHA-256:
+6db2ef4ed35f3b3de74ebc2e00404a9607f76d499f576b8d4043cf14f1ed175c  IdnaMappingTable.txt
+ff58e5823bd095166564a006e47d111130813dcf8bf234ef79fa51a870edb48f  UnicodeData.txt
+89e83cf9cc8bef6c1f8bf77e42cf6f0341dfa42e66261f4dbe9b492e7a23c8ee  CompositionExclusions.txt
+71ed943a49c58568d8d92e80ecc2ba2f06e62aee9c8ebb0e6e8bd2c3ed8b180e  DerivedBidiClass.txt
+6bd08b97da66b70ccfdab105a352de2984e02625239ec5695422c99b33d854f0  DerivedJoiningType.txt
+Generated into c/idna_table.h by scripts/gen_idna_table.py.

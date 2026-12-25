@@ -12,6 +12,7 @@
 //! permission, shortcut-registration, insertion, and synthesis failures.
 //!
 //! License: MIT (see /LICENSE in the repository root)
+#![cfg(target_os = "macos")]
 
 use std::sync::Mutex;
 #[cfg(test)]

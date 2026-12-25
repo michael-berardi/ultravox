@@ -1,50 +1,25 @@
-// Uses keyring from outside the package. Only temporary keychains that the tests make are read or written.
-// /usr/bin/security is the independent side: it reads and writes the same generic password items.
+// Uses keyring from outside the package.
+// macOS verifies parity with /usr/bin/security; Linux verifies parity with secret-tool (Secret Service);
+// Windows verifies parity with CredReadW (target "<user>.<service>", UTF-16LE password blob).
 use keyring::{credential::CredentialApi, Entry, Error};
 
+#[cfg(target_os = "macos")]
 extern "C" {
     #[axiom]
     fn clk_test_no_dialogs();
 }
 
+#[cfg(windows)]
+extern "C" {
+    #[axiom]
+    fn clk_test_win_read_raw(target: &str, out: &mut Vec<u8>) -> bool;
+    #[axiom]
+    fn clk_test_win_count(target: &str) -> i64;
+}
+
 fn main() {}
 
 const SERVICE: &str = "clack.keyring.test";
-
-struct Done {
-    status: i32,
-    stdout: String,
-}
-
-fn security(args: Vec<String>) -> Done {
-    let done = std::process::Command::new("/usr/bin/security").args(&args).output().unwrap();
-    Done { status: done.status.code().unwrap(), stdout: String::from_utf8_lossy(&done.stdout).into_owned() }
-}
-
-fn new_keychain(tag: &str) -> String {
-    let name = format!("clack-keyring-{}-{}.keychain-db", tag, std::process::id());
-    let path = std::env::temp_dir().join(name).to_string_lossy().into_owned();
-    let made = security(vec!["create-keychain".to_string(), "-p".to_string(), "test".to_string(), path.clone()]);
-    assert_eq!(made.status, 0);
-    path
-}
-
-fn drop_keychain(path: &str) {
-    let _ = security(vec!["delete-keychain".to_string(), path.to_string()]);
-    assert!(!std::path::Path::new(path).exists());
-}
-
-// Added by `security` with -A, so that reading it never asks.
-fn add_open_item(path: &str, account: &str, password: &str) {
-    let done = security(vec!["add-generic-password".to_string(), "-A".to_string(), "-s".to_string(), SERVICE.to_string(), "-a".to_string(), account.to_string(), "-w".to_string(), password.to_string(), path.to_string()]);
-    assert_eq!(done.status, 0);
-}
-
-fn read_with_security(path: &str, account: &str) -> String {
-    let done = security(vec!["find-generic-password".to_string(), "-s".to_string(), SERVICE.to_string(), "-a".to_string(), account.to_string(), "-w".to_string(), path.to_string()]);
-    assert_eq!(done.status, 0);
-    done.stdout.trim().to_string()
-}
 
 fn what(r: Result<String, Error>) -> String {
     match r {
@@ -56,12 +31,52 @@ fn what(r: Result<String, Error>) -> String {
 
 fn done(r: Result<(), Error>) -> Result<(), String> { r.map_err(|e| e.to_string()) }
 
+#[cfg(target_os = "macos")]
+struct Done {
+    status: i32,
+    stdout: String,
+}
+
+#[cfg(target_os = "macos")]
+fn security(args: Vec<String>) -> Done {
+    let done = std::process::Command::new("/usr/bin/security").args(&args).output().unwrap();
+    Done { status: done.status.code().unwrap(), stdout: String::from_utf8_lossy(&done.stdout).into_owned() }
+}
+
+#[cfg(target_os = "macos")]
+fn new_keychain(tag: &str) -> String {
+    let name = format!("clack-keyring-{}-{}.keychain-db", tag, std::process::id());
+    let path = std::env::temp_dir().join(name).to_string_lossy().into_owned();
+    let made = security(vec!["create-keychain".to_string(), "-p".to_string(), "test".to_string(), path.clone()]);
+    assert_eq!(made.status, 0);
+    path
+}
+
+#[cfg(target_os = "macos")]
+fn drop_keychain(path: &str) {
+    let _ = security(vec!["delete-keychain".to_string(), path.to_string()]);
+    assert!(!std::path::Path::new(path).exists());
+}
+
+#[cfg(target_os = "macos")]
+fn add_open_item(path: &str, account: &str, password: &str) {
+    let done = security(vec!["add-generic-password".to_string(), "-A".to_string(), "-s".to_string(), SERVICE.to_string(), "-a".to_string(), account.to_string(), "-w".to_string(), password.to_string(), path.to_string()]);
+    assert_eq!(done.status, 0);
+}
+
+#[cfg(target_os = "macos")]
+fn read_with_security(path: &str, account: &str) -> String {
+    let done = security(vec!["find-generic-password".to_string(), "-s".to_string(), SERVICE.to_string(), "-a".to_string(), account.to_string(), "-w".to_string(), path.to_string()]);
+    assert_eq!(done.status, 0);
+    done.stdout.trim().to_string()
+}
+
+#[cfg(target_os = "macos")]
 fn both_ways(path: &str) -> Result<(), String> {
     let mine = Entry::new_in_file(path, SERVICE, "made-here").map_err(|e| format!("{e}"))?;
     assert_eq!(what(mine.get_password()), "none");
     assert!(matches!(mine.delete_credential(), Err(Error::NoEntry)));
 
-    // theirs to ours, and ours back to theirs
     add_open_item(path, "made-there", "from security 123");
     let theirs = Entry::new_in_file(path, SERVICE, "made-there").map_err(|e| format!("{e}"))?;
     assert_eq!(what(theirs.get_password()), "ok from security 123");
@@ -71,7 +86,6 @@ fn both_ways(path: &str) -> Result<(), String> {
     let utf8 = Entry::new_in_file(path, SERVICE, "utf8").map_err(|e| format!("{e}"))?;
     assert_eq!(what(utf8.get_password()), "ok säcond ✓");
 
-    // our own item: written, changed, read and removed; `security` sees it under the same names
     done(mine.set_password("first"))?;
     done(mine.set_password("second ✓"))?;
     assert_eq!(what(mine.get_password()), "ok second ✓");
@@ -95,6 +109,7 @@ fn both_ways(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn items_in_a_temporary_keychain() {
     unsafe { clk_test_no_dialogs() };
@@ -104,6 +119,91 @@ fn items_in_a_temporary_keychain() {
     if let Err(why) = result {
         panic!("{}", why);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_secret_service_parity() {
+    let svc = format!("{}.{}", SERVICE, std::process::id());
+    let entry = Entry::new(&svc, "made-here").unwrap();
+    assert_eq!(what(entry.get_password()), "none");
+    assert!(matches!(entry.delete_credential(), Err(Error::NoEntry)));
+
+    done(entry.set_password("first")).unwrap();
+    done(entry.set_password("second ✓")).unwrap();
+    assert_eq!(what(entry.get_password()), "ok second ✓");
+
+    // Verify secret-tool finds it with Rust keyring 3's exact attributes: target=default, service, username.
+    let lookup = std::process::Command::new("/usr/bin/secret-tool")
+        .args(["lookup", "target", "default", "service", &svc, "username", "made-here"])
+        .output().unwrap();
+    assert_eq!(lookup.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&lookup.stdout), "second ✓");
+
+    // Binary secret & BadEncoding.
+    let binary: Vec<u8> = vec![1, 255, 2, 128, 10];
+    done(entry.set_secret(&binary)).unwrap();
+    assert_eq!(entry.get_secret().unwrap(), binary);
+    match entry.get_password() {
+        Err(Error::BadEncoding(bytes)) => assert_eq!(bytes, binary),
+        other => panic!("expected BadEncoding, got {:?}", other),
+    }
+    done(entry.delete_credential()).unwrap();
+    assert_eq!(what(entry.get_password()), "none");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_credential_manager_parity() {
+    let svc = format!("{}.{}", SERVICE, std::process::id());
+    let entry = Entry::new(&svc, "made-here").unwrap();
+    assert_eq!(what(entry.get_password()), "none");
+    assert!(matches!(entry.delete_credential(), Err(Error::NoEntry)));
+
+    done(entry.set_password("first")).unwrap();
+    done(entry.set_password("second ✓")).unwrap();
+    assert_eq!(what(entry.get_password()), "ok second ✓");
+
+    // Verify CredReadW finds it under Rust keyring 3's exact target name "<user>.<service>" with UTF-16LE bytes.
+    let target = format!("made-here.{}", svc);
+    let mut raw: Vec<u8> = Vec::new();
+    assert!(unsafe { clk_test_win_read_raw(target.as_str(), &mut raw) });
+    // "second ✓" in UTF-16LE: 8 code units = 16 bytes, 's' = 0x73,0x00 ... '✓' (U+2713) = 0x13,0x27.
+    assert_eq!(raw.len(), 16);
+    assert_eq!((raw[0], raw[1], raw[14], raw[15]), (0x73, 0x00, 0x13, 0x27));
+
+    // Odd-length raw secret returns BadEncoding on get_password, exact bytes on get_secret.
+    let binary: Vec<u8> = vec![0, 255, 0, 128, 10];
+    done(entry.set_secret(&binary)).unwrap();
+    assert_eq!(entry.get_secret().unwrap(), binary);
+    match entry.get_password() {
+        Err(Error::BadEncoding(bytes)) => assert_eq!(bytes, binary),
+        other => panic!("expected BadEncoding, got {:?}", other),
+    }
+    done(entry.delete_credential()).unwrap();
+    assert_eq!(what(entry.get_password()), "none");
+}
+
+/// One credential holds 2560 bytes. A longer secret is in pieces, and none of them stays behind.
+#[cfg(windows)]
+#[test]
+fn windows_secrets_of_any_length() {
+    let svc = format!("{}.long.{}", SERVICE, std::process::id());
+    let entry = Entry::new(&svc, "long").unwrap();
+    let target = format!("long.{}", svc);
+    let count = || unsafe { clk_test_win_count(target.as_str()) };
+    for (len, credentials) in [(2560, 1), (2561, 3), (5120, 3), (5121, 4), (100, 1), (30000, 13), (7000, 4)] {
+        let secret: Vec<u8> = (0..len).map(|i| (i * 7 + len) as u8).collect();
+        done(entry.set_secret(&secret)).unwrap();
+        assert!(entry.get_secret().unwrap() == secret, "{len}");
+        assert_eq!(count(), credentials, "{len}");
+    }
+    let text = "säcond ✓ ".repeat(700);
+    done(entry.set_password(&text)).unwrap();
+    assert!(entry.get_password().unwrap() == text);
+    done(entry.delete_credential()).unwrap();
+    assert_eq!(count(), 0);
+    assert_eq!(what(entry.get_password()), "none");
 }
 
 #[test]
@@ -119,10 +219,9 @@ fn errors_have_the_crates_words() {
     assert!(Entry::new("com.example.clack.never-used", "a").is_ok());
 }
 
-// The next functions have the lines of distribution.rs, unchanged.
 fn keychain_entry(account: &str) -> Result<Entry, String> {
     let service = "com.example.clack.never-used".to_string();
-    Entry::new(&service, account).map_err(|error| format!("macOS Keychain unavailable: {error}"))
+    Entry::new(&service, account).map_err(|error| format!("OS credential store unavailable: {error}"))
 }
 
 fn remove(entry: Entry) -> Result<(), String> {

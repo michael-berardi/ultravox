@@ -11,7 +11,7 @@ An optional **UltraVox Pro license** unlocks the Pro features in the official bu
 | | Core (free, open source) | Pro license (optional) |
 |---|---|---|
 | License | MIT source | Unlocks Pro features in the official build |
-| Platform | macOS 14 or newer on Apple silicon | Same |
+| Platforms | macOS 14 or newer on Apple silicon; Windows 10 or 11 and Linux on x86-64 | Same |
 | Transcription | Microphone, local files, and supported URLs | Same |
 | Manual custom dictionary | Included; terms and aliases stay on device | Same |
 | Retex vocabulary | Not unlocked; Retex is never invoked | macOS: explicitly selected vaults only; read-only local scan |
@@ -30,27 +30,32 @@ Voice Studio on macOS, part of Pro, is powered by FluidAudio PocketTTS. Create a
 ## Requirements
 
 - **macOS:** 14+ on Apple Silicon; macOS 15+ for Meeting mode, Lecture mode, and system-audio capture
+- **Windows:** 10 or 11 on x86-64. The window needs Microsoft's WebView2, which Windows 11 has and Windows 10 usually has; UltraVox says so when it is missing
+- **Linux:** x86-64 with GTK 3 and WebKitGTK 4.1, from Ubuntu 22.04 on (`sudo apt install libwebkit2gtk-4.1-0 libfuse2`). Without FUSE, start the AppImage with `--appimage-extract-and-run`. A Pro license needs a secret service, such as GNOME Keyring
+- English transcription on Windows and Linux needs a processor with AVX2, as most since 2013 have
 - Microphone permission for speech recording
-- Accessibility permission when inserting transcripts into another app or using a modifier-only global shortcut
-- Screen Recording permission for Meeting mode and Lecture mode
+- On the Mac, Accessibility permission when inserting transcripts into another app or using a modifier-only global shortcut
+- On the Mac, Screen Recording permission for Meeting mode and Lecture mode
 - Optional on macOS for Pro Retex vocabulary: an installed `retex` command and one or more vault directories explicitly selected in **Settings → Dictionary**
 
 ## Install
 
-Download the [UltraVox v0.14.0 release](https://github.com/michael-berardi/ultravox/releases/tag/v0.14.0) and verify it against the SHA-256 file next to it. It is for Macs with Apple silicon.
+Download the [UltraVox v0.15.0 release](https://github.com/michael-berardi/ultravox/releases/tag/v0.15.0) and verify it against the SHA-256 file next to it.
 
 Since 0.13.8 UltraVox uses the bundle identifier `com.paretocybernetics.ultravox`. Versions before 0.13.8 cannot install it through their built-in updater, so download it once by hand. On first launch it moves your settings, history, models and recordings forward, and macOS asks for each permission again.
 
-Use `UltraVox-macos-arm64.pkg`, or `UltraVox-macos-arm64.zip` if you prefer to copy the app yourself.
+On a Mac use `UltraVox-macos-arm64.pkg`, or `UltraVox-macos-arm64.zip` if you prefer to copy the app yourself.
+
+`UltraVox-windows-x86_64-setup.exe` installs for your user, without administrator rights. It has no publisher's signature yet, so check its SHA-256; Windows may ask before it runs it. `UltraVox-linux-x86_64.AppImage` is the whole app in one file: `chmod +x` it and start it from where it should stay, because updates replace that file.
 
 macOS packages are Developer ID signed, notarized by Apple, and staple-verified. The app installs to `/Applications/UltraVox.app`. Building from source gives you the same core without the Pro module; see [Build from source](#build-from-source). Development builds (`pnpm app:dev`) use a separate identity and do not share the permissions you gave the official app.
 
 ## Quick start
 
 1. Launch UltraVox and grant only the permissions needed for your workflow.
-2. Download English (Phonon-2).
-3. Set a global shortcut in **Settings → Shortcut**.
-4. Press the shortcut, speak, then press it again to transcribe.
+2. Download English (Phonon-2). Windows and Linux also offer multilingual Whisper.
+3. On the Mac, set a global shortcut in **Settings → Shortcut**.
+4. Press the shortcut, speak, then press it again to transcribe. On Windows and Linux use the record button; the text goes to the clipboard.
 5. With an active UltraVox Pro license, use **Meeting mode** for system audio plus microphone, or **Lecture mode** for system audio only.
 
 ## Licensing
@@ -86,12 +91,12 @@ Source builds do not include the Pro module. Do not install a locally built app 
 
 ## Architecture
 
-- **React** draws the interface, in the web view of macOS.
+- **React** draws the interface, in the web view of the system (WebKit, WebView2 on Windows, WebKitGTK on Linux).
 - **Bezel** provides the window, tray menu, shortcuts and app bundle.
 - **Clack** handles application state, history, the dictionary, permissioned Retex runs, downloads and the command line (`clack/`).
-- **C and Objective-C** record the microphone and decode media files (`native/`).
+- **C and Objective-C** record the microphone and decode media files (`native/`), with one small file for each system.
 - **Swift and FluidAudio** provide macOS permissions, accessibility, meetings, system audio and Voice Studio speech synthesis.
-- **Phonon-2** (a 164 MB English model by Fermion Research, run in-process on the CPU) provides English transcription.
+- **Phonon-2** (a 164 MB English model by Fermion Research, run in-process on the CPU) provides English transcription; **whisper.cpp** provides other languages on Windows and Linux.
 - **The Pro module** (`clack/app/src/pro/`, `apps/desktop/src/pro/`) is compiled only into official builds and stays locked without a valid entitlement; the open-source build links stubs in its place.
 
 Optional platform integrations degrade safely when metadata or permissions are unavailable. Transcription history and audio stay on the device.

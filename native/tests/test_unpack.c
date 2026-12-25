@@ -5,7 +5,7 @@
 
 static uint8_t tar[1 << 20];
 static size_t tar_len;
-static char dir[256], archive[300];
+static char dir[700], archive[800];
 static const char *const NAMES[] = {"model.fermion", "config.json", NULL};
 
 static void member(const char *name, char type, const void *data, size_t n) {
@@ -37,9 +37,9 @@ static void save(size_t keep) {
     fclose(f);
 }
 static bool holds(const char *name, const void *p, size_t n) {
-    char path[600]; struct stat st;
+    char path[800]; struct stat st;
     snprintf(path, sizeof path, "%s/%s", dir, name);
-    if (stat(path, &st) || (st.st_mode & 0777) != 0600 || (size_t)st.st_size != n) return false;
+    if (stat(path, &st) || !only_mine(path) || (size_t)st.st_size != n) return false;
     uint8_t *b = malloc(n + 1);
     FILE *f = fopen(path, "rb");
     bool same = fread(b, 1, n, f) == n && !memcmp(b, p, n);
@@ -83,11 +83,10 @@ static void refuses_damage(void) {
 }
 
 int main(void) {
-    snprintf(dir, sizeof dir, "%s/uv-unpack-XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
-    if (!mkdtemp(dir)) return 1;
+    temp_dir(dir, sizeof dir, "unpack");
     snprintf(archive, sizeof archive, "%s/a.tar.zst", dir);
     TEST(unpacks); TEST(refuses_other_members); TEST(refuses_damage);
-    char path[600];
+    char path[800];
     for (int i = 0; NAMES[i]; i++) snprintf(path, sizeof path, "%s/%s", dir, NAMES[i]), unlink(path);
     unlink(archive), rmdir(dir);
     return report("unpack");

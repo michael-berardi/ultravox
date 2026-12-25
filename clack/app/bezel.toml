@@ -2,9 +2,10 @@
 
 [app]
 name = "UltraVox"
-version = "0.14.0"
+version = "0.15.0"
 web = "apps/desktop/dist"
-# With the bundle id this is where the page's saved settings are. The single instance is held by early() in src/lib.clack.
+# With the bundle id this is where the page's saved settings are. The single instance: early() in src/lib.clack
+# on the Mac, elsewhere Bezel's, which tools/build.py adds here.
 origin = "tauri://localhost"
 
 [window]

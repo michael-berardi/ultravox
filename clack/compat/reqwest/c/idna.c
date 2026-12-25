@@ -1,3 +1,4 @@
+extern void clack_free(void *);
 /* A host name to its ASCII form as the URL standard asks (UTS #46, not transitional, not strict), with the ICU that macOS ships. */
 #include <stdbool.h>
 #include <stdint.h>
@@ -23,7 +24,7 @@ bool clk_rq_idna(Str name, Str *out) {
                              UIDNA_ERROR_LEADING_HYPHEN | UIDNA_ERROR_TRAILING_HYPHEN | UIDNA_ERROR_HYPHEN_3_4;
     if (U_FAILURE(code) || n < 0 || n > room || (info.errors & ~ignored)) { free(ascii); return false; }
     ascii[n] = 0;
-    if (out->cap) free(out->data);
+    if (out->cap) clack_free(out->data);
     if (!n) { free(ascii); *out = (Str){"", 0, 0}; return true; }
     *out = (Str){ascii, (size_t)n, (size_t)room};
     return true;

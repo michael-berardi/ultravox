@@ -1,6 +1,5 @@
 /* The calls of uv_native.h with Clack's strings. */
 #include "uv_internal.h"
-#include <pthread.h>
 
 typedef struct { char *data; size_t len, cap; } Text;                 /* &str and String of clack_rt.h */
 
@@ -150,13 +149,29 @@ void uvk_explain_empty(Text path, Text *out) {
     set(out, text);
     free(file), free(text);
 }
+#ifndef __APPLE__
+/* `flags`: 1 translate, 2 suppress blanks, 4 timestamps, 8 beam search. */
+int64_t uvk_whisper_transcribe(Text model, Text path, Text language, Text prompt, int64_t flags, double temperature, double no_speech, int64_t beam, Text id, Text *out, Text *msg) {
+    uv_error err = {0};
+    char *from = c_text(model), *file = c_text(path), *lang = c_text(language), *words = c_text(prompt), *name = c_text(id);
+    uv_whisper_options o = {.language = lang, .prompt = words, .translate = flags & 1, .suppress_blank = flags & 2, .timestamps = flags & 4, .beam_search = flags & 8,
+                            .temperature = (float)temperature, .no_speech_threshold = (float)no_speech, .beam_size = beam > 0 && beam < 100 ? (int32_t)beam : 1};
+    char *text = uv_whisper_transcribe(from, file, &o, *name ? name : NULL, &err);
+    if (text) set(out, text);
+    free(from), free(file), free(lang), free(words), free(name), free(text);
+    return done(text, &err, msg);
+}
+#endif
 void uvk_speech_unload(void) { uv_speech_unload(); }
 /* `names` has one name per line. */
 int64_t uvk_unpack(Text archive, Text dir, Text names, Text *msg) {
     uv_error err = {0};
     char *from = c_text(archive), *to = c_text(dir), *all = c_text(names), *list[17] = {0};
     size_t n = 0;
-    for (char *rest = all, *one; n < 16 && (one = strsep(&rest, "\n"));) list[n++] = one;
+    for (char *one = all, *end; n < 16 && one; one = end) {
+        if ((end = strchr(one, '\n'))) *end++ = 0;
+        list[n++] = one;
+    }
     bool ok = uv_unpack(from, to, (const char *const *)list, &err);
     free(from), free(to), free(all);
     return done(ok, &err, msg);

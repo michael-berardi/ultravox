@@ -124,7 +124,7 @@ class Settings(unittest.TestCase):
     def test_every_file_is_there(self):
         bundle = self.bezel["bundle"]
         for file in (bundle["icon"], bundle["info_plist"], bundle["entitlements"], *bundle["resources"], *self.bezel["native"]["clack_sources"],
-                     *("third_party/phonon2/" + name for name in build.LIBRARIES)):
+                     *("third_party/phonon2/" + name for names in build.LIBRARIES.values() for name in names)):
             self.assertTrue((REPO / file).is_file(), file)
 
     def test_the_reminder_window_may_call(self):
@@ -147,6 +147,21 @@ class Settings(unittest.TestCase):
         self.assertNotIn(self.bezel["bundle"]["identifier"], text)
         self.assertIn("script-src 'self' 'sha256-", new["security"]["csp"])
         self.assertEqual(build.script_hashes("<script>a()</script><script src='x.js'></script>"), " 'sha256-qVpDBgj7bpq5hMAcGp3AOc79J3Y1Z4HvySTwKrWDoy4='")
+
+    def test_a_second_launch(self):
+        for system in build.LIBRARIES:
+            for asked in (None, "com.example.x"):
+                new = tomllib.loads(build.settings(self.text, PAGE, asked, system))
+                self.assertEqual(new["app"].get("single_instance"), None if system == "macos" else new["bundle"]["identifier"])
+
+    def test_linux_and_windows_have_the_engine_as_a_resource(self):
+        for system, names in build.LIBRARIES.items():
+            new = tomllib.loads(build.settings(self.text, PAGE, None, system))["bundle"]
+            for name in names:
+                self.assertEqual(new["resources"].get("third_party/phonon2/" + name), None if system == "macos" else "phonon2/" + name)
+            self.assertEqual(new["icon"].endswith(".icns"), system == "macos")
+            self.assertTrue((REPO / new["icon"]).is_file())
+        self.assertIn('folder.join("phonon2")', (ROOT / "app/src/lib.clack").read_text())
 
 
 if __name__ == "__main__":

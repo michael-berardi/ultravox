@@ -1,4 +1,5 @@
-//! Materials behind the page. Bezel makes the view and rounds it with the window, so the radius is not used.
+//! Materials behind the page. macOS only; no-op on Linux and Windows, as in the Rust build.
+#[cfg(target_os = "macos")]
 use desktop::window::{Effect, EffectState, EffectsBuilder};
 
 pub type Error = String;
@@ -8,6 +9,7 @@ pub enum NSVisualEffectMaterial { UnderWindowBackground, FullScreenUI }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NSVisualEffectState { FollowsWindowActiveState, Active, Inactive }
 
+#[cfg(target_os = "macos")]
 pub fn apply_vibrancy(window: &desktop::WebviewWindow, material: NSVisualEffectMaterial, state: Option<NSVisualEffectState>, _radius: Option<f64>) -> Result<(), String> {
     let effect = match material {
         NSVisualEffectMaterial::UnderWindowBackground => Effect::UnderWindowBackground,
@@ -20,4 +22,14 @@ pub fn apply_vibrancy(window: &desktop::WebviewWindow, material: NSVisualEffectM
     };
     window.set_effects(Some(EffectsBuilder::new().effect(effect).state(state).build()))
 }
+
+#[cfg(not(target_os = "macos"))]
+pub fn apply_vibrancy(_window: &desktop::WebviewWindow, _material: NSVisualEffectMaterial, _state: Option<NSVisualEffectState>, _radius: Option<f64>) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 pub fn clear_vibrancy(window: &desktop::WebviewWindow) -> Result<(), String> { window.set_effects(None) }
+
+#[cfg(not(target_os = "macos"))]
+pub fn clear_vibrancy(_window: &desktop::WebviewWindow) -> Result<(), String> { Ok(()) }

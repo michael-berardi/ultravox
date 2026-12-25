@@ -1,9 +1,19 @@
 [package]
 name = "uvnative"
-version = "0.1.0"
-description = "UltraVox: microphone recording, media decoding and the Phonon-2 speech engine, in C on the system's frameworks."
+version = "0.2.0"
+description = "UltraVox: microphone recording, media decoding and the speech engines, in C."
 
 [build]
-macos_c_sources = ["c/pcm.c", "c/decode.c", "c/ogg.c", "c/mkv.c", "c/vorbis.c", "c/mel.c", "c/phonon.c", "c/unpack.c", "c/recorder.c", "c/coreaudio.m", "c/clack.c"]
-macos_frameworks = ["AudioToolbox", "CoreAudio", "CoreFoundation", "Foundation"]
+c_sources = ["c/pcm.c", "c/decode.c", "c/ogg.c", "c/mkv.c", "c/vorbis.c", "c/mel.c", "c/phonon.c", "c/unpack.c", "c/recorder.c", "c/clack.c"]
 c_flags = ["-Iinclude", "-Ivendor/libogg/include", "-Ivendor/libvorbis/include", "-Ivendor/libvorbis/lib", "-Ivendor/nestegg/include", "-O2"]
+
+macos_c_sources = ["c/port_posix.c", "c/media_macos.c", "c/microphone_macos.m"]
+macos_frameworks = ["AudioToolbox", "CoreAudio", "CoreFoundation", "Foundation"]
+
+# libwhisper.a comes from ../libwhisper/build.sh linux ../libwhisper/out/linux, and the same with windows
+linux_c_sources = ["c/port_posix.c", "c/port_other.c", "c/microphone_linux.c", "c/media.c", "c/codecs.c", "c/aac.c", "c/alac.c", "c/flac.c", "c/mp3.c", "c/opus.c", "c/whisper.c"]
+linux_c_flags = ["-std=gnu11", "-D_GNU_SOURCE", "-Ivendor/opus", "-Ivendor/opus/include", "-Ivendor/opus/celt", "-Ivendor/opus/silk", "-I../libwhisper/whisper.cpp/ggml/include"]
+linux_link_libs = ["../libwhisper/out/linux/libwhisper.a", "m", "dl", "pthread"]
+windows_c_sources = ["c/port_windows.c", "c/port_other.c", "c/microphone_windows.c", "c/media.c", "c/codecs.c", "c/aac.c", "c/alac.c", "c/flac.c", "c/mp3.c", "c/opus.c", "c/whisper.c"]
+windows_c_flags = ["-std=gnu11", "-D_GNU_SOURCE", "-Ivendor/opus", "-Ivendor/opus/include", "-Ivendor/opus/celt", "-Ivendor/opus/silk", "-I../libwhisper/whisper.cpp/ggml/include"]
+windows_link_libs = ["../libwhisper/out/windows/libwhisper.a", "stdc++", "ole32", "pthread"]

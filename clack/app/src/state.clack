@@ -21,7 +21,7 @@ use ultravox_core::{
 #[cfg(target_os = "macos")]
 use ultravox_macos_bridge as bridge;
 #[cfg(not(target_os = "macos"))]
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+use ultravox_core::phonon::{transcribe_with_whisper, WhisperOptions};
 
 use crate::events::{
     IndicatorHidePayload, IndicatorShowPayload, MeetingDetection, MeetingDetectionPendingPayload,
@@ -245,149 +245,6 @@ pub(crate) fn superseded_fluid_audio_dirs() -> Vec<PathBuf> {
             .join("Library/Application Support/FluidAudio/Models/parakeet-tdt-0.6b-v2")];
     }
     Vec::new()
-}
-
-#[cfg(not(target_os = "macos"))]
-struct WhisperOptions {
-    language: String,
-    translate: bool,
-    suppress_blank: bool,
-    show_timestamps: bool,
-    temperature: f32,
-    no_speech_threshold: f32,
-    initial_prompt: String,
-    use_beam_search: bool,
-    beam_size: i32,
-}
-
-#[cfg(not(target_os = "macos"))]
-fn transcribe_with_whisper(
-    audio_path: &std::path::Path,
-    model_path: &std::path::Path,
-    options: WhisperOptions,
-) -> Result<String, String> {
-    let input =
-        ultravox_core::prepare_transcription_audio(audio_path).map_err(|e| e.to_string())?;
-    let audio_path = input.path();
-    if !model_path.is_file() {
-        return Err(format!(
-            "Whisper model is not downloaded: {}",
-            model_path.display()
-        ));
-    }
-    let mut reader = hound::WavReader::open(audio_path)
-        .map_err(|error| format!("failed to read recorded audio: {error}"))?;
-    let spec = reader.spec();
-    if spec.channels != 1 || spec.sample_rate != 16_000 {
-        return Err(format!(
-            "Whisper requires 16 kHz mono WAV input; received {} Hz / {} channels",
-            spec.sample_rate, spec.channels
-        ));
-    }
-    let samples = match (spec.sample_format, spec.bits_per_sample) {
-        (hound::SampleFormat::Int, 16) => reader
-            .samples::<i16>()
-            .map(|sample| {
-                sample
-                    .map(|value| value as f32 / i16::MAX as f32)
-                    .map_err(|error| error.to_string())
-            })
-            .collect::<Result<Vec<_>, _>>()?,
-        (hound::SampleFormat::Float, 32) => reader
-            .samples::<f32>()
-            .map(|sample| sample.map_err(|error| error.to_string()))
-            .collect::<Result<Vec<_>, _>>()?,
-        _ => {
-            return Err(format!(
-                "Whisper requires 16-bit PCM or 32-bit float WAV input; received {}-bit {:?}",
-                spec.bits_per_sample, spec.sample_format
-            ))
-        }
-    };
-    let context = WhisperContext::new_with_params(model_path, WhisperContextParameters::default())
-        .map_err(|error| format!("failed to load Whisper model: {error}"))?;
-    let mut state = context
-        .create_state()
-        .map_err(|error| format!("failed to initialize Whisper: {error}"))?;
-    let strategy = if options.use_beam_search {
-        SamplingStrategy::BeamSearch {
-            beam_size: options.beam_size.max(1),
-            patience: -1.0,
-        }
-    } else {
-        SamplingStrategy::Greedy { best_of: 1 }
-    };
-    let mut params = FullParams::new(strategy);
-    params.set_n_threads(
-        std::thread::available_parallelism()
-            .map(|threads| threads.get().min(8) as i32)
-            .unwrap_or(4),
-    );
-    params.set_translate(options.translate);
-    params.set_suppress_blank(options.suppress_blank);
-    params.set_no_timestamps(!options.show_timestamps);
-    params.set_temperature(options.temperature);
-    params.set_no_speech_thold(options.no_speech_threshold);
-    params.set_print_progress(false);
-    params.set_print_realtime(false);
-    params.set_print_timestamps(false);
-    let detect_language = options.language.is_empty() || options.language == "auto";
-    params.set_language((!detect_language).then_some(options.language.as_str()));
-    params.set_detect_language(detect_language);
-    if !options.initial_prompt.is_empty() {
-        params.set_initial_prompt(&options.initial_prompt);
-    }
-    state
-        .full(params, &samples)
-        .map_err(|error| format!("Whisper transcription failed: {error}"))?;
-    let mut text = String::new();
-    for segment in state.as_iter() {
-        text.push_str(
-            &segment
-                .to_str_lossy()
-                .map_err(|error| format!("failed to read Whisper output: {error}"))?,
-        );
-    }
-    if text.trim().is_empty() {
-        return Err(format!(
-            "transcription returned empty text: {}",
-            ultravox_core::phonon::explain_empty(audio_path)
-        ));
-    }
-    Ok(text.trim().to_string())
-}
-
-#[cfg(all(test, not(target_os = "macos")))]
-mod whisper_integration_test {
-    #[test]
-    #[ignore = "requires ULTRAVOX_TEST_WHISPER_MODEL"]
-    fn transcribes_the_real_jfk_fixture() {
-        let model = std::env::var("ULTRAVOX_TEST_WHISPER_MODEL")
-            .expect("ULTRAVOX_TEST_WHISPER_MODEL must point to ggml-base.en.bin");
-        let audio = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../test/fixtures/jfk-short.wav");
-        let text = super::transcribe_with_whisper(
-            &audio,
-            std::path::Path::new(&model),
-            super::WhisperOptions {
-                language: "en".to_string(),
-                translate: false,
-                suppress_blank: true,
-                show_timestamps: false,
-                temperature: 0.0,
-                no_speech_threshold: 0.6,
-                initial_prompt: String::new(),
-                use_beam_search: false,
-                beam_size: 5,
-            },
-        )
-        .unwrap()
-        .to_ascii_lowercase();
-        assert!(
-            text.contains("fellow") && text.contains("americans"),
-            "{text}"
-        );
-    }
 }
 
 /// Resolve symlink aliases in the existing prefix without requiring a first-run
@@ -1589,12 +1446,12 @@ impl AppState {
                     language: config.whisper_language.0.clone(),
                     translate: config.translate_to_english,
                     suppress_blank: config.suppress_blank_audio,
-                    show_timestamps: config.show_timestamps,
-                    temperature: config.temperature as f32,
-                    no_speech_threshold: config.no_speech_threshold as f32,
-                    initial_prompt: dictionary.initial_prompt(&config.initial_prompt),
-                    use_beam_search: config.use_beam_search,
-                    beam_size: config.beam_size as i32,
+                    timestamps: config.show_timestamps,
+                    temperature: config.temperature as f64,
+                    no_speech_threshold: config.no_speech_threshold as f64,
+                    prompt: dictionary.initial_prompt(&config.initial_prompt),
+                    beam_search: config.use_beam_search,
+                    beam_size: config.beam_size as i64,
                 },
                 config.model_language != "multilingual",
             )
@@ -1606,7 +1463,7 @@ impl AppState {
             let audio_path = input.path();
             #[cfg(not(target_os = "macos"))]
             if !english {
-                return transcribe_with_whisper(audio_path, &model_path, whisper_options);
+                return transcribe_with_whisper(&model_path, audio_path, &whisper_options, &recording_id_for_task);
             }
             let result = ultravox_core::phonon::transcribe_file(
                 &models_dir_for_phonon,
@@ -1620,7 +1477,7 @@ impl AppState {
                     && model_path.is_file()
                 {
                     eprintln!("Phonon-2 failed ({error}); using the previous English model");
-                    return transcribe_with_whisper(audio_path, &model_path, whisper_options);
+                    return transcribe_with_whisper(&model_path, audio_path, &whisper_options, &recording_id_for_task);
                 }
             }
             result.map_err(|error| error.to_string())

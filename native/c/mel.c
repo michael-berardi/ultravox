@@ -4,10 +4,23 @@
  * The result has the bits the model was measured with, so the order of every float operation matters: the transform follows
  * realfft 3.5.0 (512 real = 256 complex + a last pass) and the NEON radix-4 path of rustfft 6.4.1 with 16-point base
  * transforms (both MIT or Apache-2.0). Sums stay in order and the compiler may not fuse a multiply with an add. */
+#ifdef __clang__
 #pragma STDC FP_CONTRACT OFF
+#endif
 #include "uv_internal.h"
+#ifdef __aarch64__
 #include <arm_neon.h>
+#else
+#include <emmintrin.h>
+#endif
 #include <math.h>
+
+/* The logf of macOS rounds correctly; those of glibc and Windows do not always, but the double one, rounded, does. */
+#ifdef __APPLE__
+#define LOG logf
+#else
+#define LOG(x) ((float)log((double)(x)))
+#endif
 
 #define N 512
 #define HALF 256
@@ -15,7 +28,17 @@
 #define WIN 400
 #define BINS (HALF + 1)
 
+#ifdef __aarch64__
 typedef float32x4_t V;   /* two complex numbers */
+#else
+typedef __m128 V;
+#define vld1q_f32 _mm_loadu_ps
+#define vst1q_f32 _mm_storeu_ps
+#define vaddq_f32 _mm_add_ps
+#define vsubq_f32 _mm_sub_ps
+#define vmulq_f32 _mm_mul_ps
+#define vmovq_n_f32 _mm_set1_ps
+#endif
 typedef struct { V a, b, c, d; } V4;
 
 struct uv_mel {
@@ -40,6 +63,7 @@ static V twiddles(size_t i, size_t j, size_t n) {
     return vld1q_f32(t);
 }
 
+#ifdef __aarch64__
 static inline V mul(V left, V right) {
     V t1 = vtrn1q_f32(right, right), t2 = vtrn2q_f32(right, vnegq_f32(right));
     return vfmaq_f32(vrev64q_f32(vmulq_f32(t2, left)), t1, left);
@@ -48,14 +72,42 @@ static inline V rot90(V v) {
     const uint32x4_t sign = {0, 0x80000000u, 0, 0x80000000u};
     return vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(vrev64q_f32(v)), sign));
 }
+static inline V lo(V a, V b) { return vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(a), vreinterpretq_f64_f32(b))); }
+static inline V hi(V a, V b) { return vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(a), vreinterpretq_f64_f32(b))); }
+#else
+/* a * b + c, rounded once, on processors without that instruction too: the product is exact in double, and a sum that is not
+ * gets an odd last bit, so rounding it to float cannot tip the wrong way. */
+static inline __m128d sum_to_odd(__m128d p, __m128d c) {
+    __m128d s = _mm_add_pd(p, c), t = _mm_sub_pd(s, p), rest = _mm_add_pd(_mm_sub_pd(p, _mm_sub_pd(s, t)), _mm_sub_pd(c, t));
+    const __m128d zero = _mm_setzero_pd();
+    const __m128i one = _mm_set1_epi64x(1);
+    /* An even last bit and a rest: one step towards the rest. */
+    __m128i bits = _mm_castpd_si128(s), inexact = _mm_castpd_si128(_mm_cmpneq_pd(rest, zero)), odd = _mm_and_si128(bits, one);
+    __m128i away = _mm_castpd_si128(_mm_cmpgt_pd(_mm_xor_pd(rest, _mm_and_pd(s, _mm_set1_pd(-0.0))), zero));   /* same sign: larger */
+    __m128i step = _mm_andnot_si128(_mm_sub_epi64(_mm_setzero_si128(), odd), inexact);
+    __m128i up = _mm_and_si128(_mm_and_si128(step, away), one), down = _mm_and_si128(_mm_andnot_si128(away, step), one);
+    return _mm_castsi128_pd(_mm_sub_epi64(_mm_add_epi64(bits, up), down));
+}
+static inline V fused(V a, V b, V c) {
+    __m128d low = sum_to_odd(_mm_mul_pd(_mm_cvtps_pd(a), _mm_cvtps_pd(b)), _mm_cvtps_pd(c));
+    __m128d high = sum_to_odd(_mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(a, a)), _mm_cvtps_pd(_mm_movehl_ps(b, b))), _mm_cvtps_pd(_mm_movehl_ps(c, c)));
+    return _mm_movelh_ps(_mm_cvtpd_ps(low), _mm_cvtpd_ps(high));
+}
+static inline V swap(V v) { return _mm_shuffle_ps(v, v, _MM_SHUFFLE(2, 3, 0, 1)); }
+static inline V mul(V left, V right) {
+    V re = _mm_shuffle_ps(right, right, _MM_SHUFFLE(2, 2, 0, 0)), im = _mm_xor_ps(_mm_shuffle_ps(right, right, _MM_SHUFFLE(3, 3, 1, 1)), _mm_set_ps(-0.0f, 0, -0.0f, 0));
+    return fused(re, left, swap(_mm_mul_ps(im, left)));
+}
+static inline V rot90(V v) { return _mm_xor_ps(swap(v), _mm_set_ps(-0.0f, 0, -0.0f, 0)); }
+static inline V lo(V a, V b) { return _mm_movelh_ps(a, b); }
+static inline V hi(V a, V b) { return _mm_movehl_ps(b, a); }
+#endif
 static inline V rot45(V v) { return vmulq_f32(vaddq_f32(rot90(v), v), vmovq_n_f32(sqrtf(0.5f))); }
 static inline V rot135(V v) { return vmulq_f32(vsubq_f32(rot90(v), v), vmovq_n_f32(sqrtf(0.5f))); }
 static inline V4 fft4(V a, V b, V c, V d) {
     V m0 = vaddq_f32(a, c), m2 = vsubq_f32(a, c), m1 = vaddq_f32(b, d), m3 = rot90(vsubq_f32(b, d));
     return (V4){vaddq_f32(m0, m1), vaddq_f32(m2, m3), vsubq_f32(m0, m1), vsubq_f32(m2, m3)};
 }
-static inline V lo(V a, V b) { return vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(a), vreinterpretq_f64_f32(b))); }
-static inline V hi(V a, V b) { return vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(a), vreinterpretq_f64_f32(b))); }
 #define AT(i) vld1q_f32(x + 2 * (i))
 #define PUT(i, v) vst1q_f32(x + 2 * (i), v)
 
@@ -170,7 +222,7 @@ float *uv_mel_run(const uv_mel *m, const float *wave, size_t n, size_t *out_fram
         for (int k = 0; k < UV_MELS; k++) {
             float sum = 0;
             for (int j = m->from[k]; j < m->to[k]; j++) sum += m->filter[k][j] * power[j];
-            feats[t * UV_MELS + k] = logf(sum + 0x1p-24f);
+            feats[t * UV_MELS + k] = LOG(sum + 0x1p-24f);
         }
     }
     free(x);

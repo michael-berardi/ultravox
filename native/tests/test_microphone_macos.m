@@ -1,4 +1,4 @@
-/* c/coreaudio.m against a pretend CoreAudio with two devices, so that no real device is opened. */
+/* c/microphone_macos.m against a pretend CoreAudio with two devices, so that no real device is opened. */
 #import <AudioToolbox/AudioToolbox.h>
 #import <CoreAudio/CoreAudio.h>
 #import <Foundation/Foundation.h>
@@ -120,7 +120,7 @@ static OSStatus p_dispose(AudioUnit u) { (void)u; P.disposed++; return 0; }
 #define AudioUnitUninitialize p_uninit
 #define AudioOutputUnitStart p_start
 #define AudioOutputUnitStop p_stop
-#include "../c/coreaudio.m"
+#include "../c/microphone_macos.m"
 
 static char path[64];
 static void reset(void) {
@@ -228,5 +228,5 @@ int main(void) {
         TEST(lists_inputs_only); TEST(generation_grows); TEST(default_device_records); TEST(chosen_device_is_watched); TEST(oversized_callback_drops_without_growing); TEST(every_failing_step_cleans_up);
         unlink(path), *strrchr(path, '/') = 0, rmdir(path);
     }
-    return report("coreaudio");
+    return report("microphone");
 }

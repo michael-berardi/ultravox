@@ -1,3 +1,4 @@
+extern void clack_free(void *);
 /* Generic passwords through the SecKeychain calls of the Security framework. Apple marks them deprecated, but they are what
  * the file keychains (the login keychain) are read with, and what made the items that existing programs have. */
 #define __STDC_WANT_LIB_EXT1__ 1
@@ -53,7 +54,7 @@ static OSStatus get_item(bool own_file, Text file, Text service, Text account, V
         uint8_t *copy = malloc(n ? n : 1);
         if (!copy) abort();
         if (n) memcpy(copy, data, n);
-        free(out->data);
+        clack_free(out->data);
         out->data = copy;
         out->len = out->cap = n;
         out->elem_size = 1;
@@ -146,7 +147,7 @@ bool clk_keychain_text(Vec *bytes, Text *out) {
         if (!copy) abort();
         memcpy(copy, bytes->data, bytes->len);
         copy[bytes->len] = 0;
-        if (out->cap) free(out->data);
+        if (out->cap) clack_free(out->data);
         out->data = copy;
         out->len = out->cap = bytes->len;
     }
@@ -166,7 +167,7 @@ void clk_keychain_message(int32_t status, Text *out) {
         size_t n = strlen(buffer);
         char *copy = strdup(buffer);
         if (!copy) abort();
-        if (out->cap) free(out->data);
+        if (out->cap) clack_free(out->data);
         out->data = copy;
         out->len = out->cap = n;
     }

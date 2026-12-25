@@ -1,16 +1,15 @@
 /* Unpacks the downloaded speech model: a tar of a few flat files, compressed with zstd. */
 #include "uv_internal.h"
-#include <errno.h>
-#include <fcntl.h>
-#include <stdio.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#pragma clang diagnostic push
+#pragma GCC diagnostic push
+#ifdef __clang__
 #pragma clang diagnostic ignored "-Weverything"
+#else
+#pragma GCC diagnostic ignored "-Wattributes"
+#endif
 #define ZSTDLIB_VISIBLE UV_HIDDEN
 #define ZSTDERRORLIB_VISIBLE UV_HIDDEN
 #include "../vendor/zstd/zstddeclib.c"
-#pragma clang diagnostic pop
+#pragma GCC diagnostic pop
 
 typedef struct { int fd; ZSTD_DStream *z; uint8_t *in; size_t in_cap; ZSTD_inBuffer from; size_t frame; bool ended; } Unzip;
 
@@ -82,8 +81,8 @@ static bool entries(Unzip *u, const char *dir, const char *const *names, uint8_t
         int fd = -1;
         if (!note) {
             if ((size_t)snprintf(path, sizeof path, "%s/%s", dir, name) >= sizeof path) return uv_fail(err, UV_ERR_DOWNLOAD, "unpack %s: path too long", name);
-            unlink(path);
-            if ((fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)) < 0) return uv_fail(err, UV_ERR_DOWNLOAD, "unpack %s: %s (os error %d)", name, strerror(errno), errno);
+            uv_unlink(path);
+            if ((fd = uv_open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)) < 0) return uv_fail(err, UV_ERR_DOWNLOAD, "unpack %s: %s (os error %d)", name, strerror(errno), errno);
         }
         bool ok = copy(u, fd, name, size, block, cap, err);
         if (fd >= 0 && close(fd) && ok) ok = uv_fail(err, UV_ERR_DOWNLOAD, "unpack %s: %s (os error %d)", name, strerror(errno), errno);
@@ -92,7 +91,7 @@ static bool entries(Unzip *u, const char *dir, const char *const *names, uint8_t
 }
 
 bool uv_unpack(const char *archive, const char *dir, const char *const *names, uv_error *err) {
-    Unzip u = {.fd = open(archive, O_RDONLY | O_CLOEXEC)};
+    Unzip u = {.fd = uv_open(archive, O_RDONLY | O_CLOEXEC, 0)};
     if (u.fd < 0) return uv_fail(err, UV_ERR_DOWNLOAD, "open %s: %s (os error %d)", archive, strerror(errno), errno);
     size_t cap = 1 << 18;
     u.z = ZSTD_createDStream(), u.in_cap = ZSTD_DStreamInSize(), u.in = uv_alloc(u.in_cap);

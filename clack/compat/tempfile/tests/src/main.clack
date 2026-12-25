@@ -1,6 +1,7 @@
 // Uses tempfile the way UltraTerm does. What the errors say was compared with tempfile 3.27.0.
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use tempfile::{NamedTempFile, TempDir};
@@ -21,6 +22,7 @@ fn a_folder_goes_with_everything_in_it() {
         let dir = tempfile::tempdir().unwrap();
         let kept = dir.path().to_path_buf();
         assert!(kept.is_absolute() && kept.is_dir());
+        #[cfg(unix)]
         assert_eq!(fs::metadata(&kept).unwrap().permissions().mode() & 0o777, 0o700);
         assert!(name(dir.path()).starts_with(".tmp"));
         assert_eq!(name(dir.path()).len(), 10);
@@ -34,6 +36,7 @@ fn a_folder_goes_with_everything_in_it() {
     assert!(path.starts_with(temp.path()));
     let inside = TempDir::new_in(&path).unwrap();
     assert_eq!(inside.path().parent(), Some(path.as_path()));
+    #[cfg(unix)]
     assert_eq!(fs::metadata(inside.path()).unwrap().permissions().mode() & 0o777, 0o700);
     let again = tempfile::tempdir_in(temp.path()).unwrap();
     assert!(again.path() != inside.path());
@@ -67,15 +70,20 @@ fn a_file_takes_the_place_of_another() {
     fs::write(&target, "old").unwrap();
     replace(dir.path(), "state.json", "new").unwrap();
     assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+    #[cfg(unix)]
     assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 
     let mut staged = NamedTempFile::new_in(dir.path()).map_err(|e| format!("stage: {e}")).unwrap();
     writeln!(staged, "line {}", 1).unwrap();
     staged.flush().unwrap();
+    #[cfg(unix)]
     staged.as_file().set_permissions(fs::Permissions::from_mode(0o755)).unwrap();
     let seen = staged.as_file().metadata().unwrap();
+    #[cfg(unix)]
     assert!(seen.is_file() && seen.mode() & 0o777 == 0o755 && seen.len() == 7);
+    #[cfg(windows)]
+    assert!(seen.is_file() && seen.len() == 7);
     let mut text = String::new();
     staged.seek(SeekFrom::Start(0)).unwrap();
     staged.read_to_string(&mut text).unwrap();
@@ -98,8 +106,13 @@ fn a_file_not_persisted_is_removed() {
     let file = NamedTempFile::new().unwrap();
     let again = file.path().to_path_buf();
     let error = file.persist("/nonexistent/x").unwrap_err();
-    assert_eq!(error.error.raw_os_error(), Some(2));
-    assert_eq!(error.to_string(), "failed to persist temporary file: No such file or directory (os error 2)");
+    #[cfg(unix)]
+    {
+        assert_eq!(error.error.raw_os_error(), Some(2));
+        assert_eq!(error.to_string(), "failed to persist temporary file: No such file or directory (os error 2)");
+    }
+    #[cfg(windows)]
+    assert_eq!(error.error.kind(), std::io::ErrorKind::NotFound);
     // The error has the file.
     assert!(again.is_file() && error.file.path() == again);
     drop(error);
@@ -110,6 +123,7 @@ fn a_file_not_persisted_is_removed() {
 fn the_builder() {
     let dir = tempfile::Builder::new().prefix("r").rand_bytes(3).tempdir().unwrap();
     assert_eq!(name(dir.path()).len(), 4);
+    #[cfg(unix)]
     assert_eq!(fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777, 0o700);
     let file = tempfile::Builder::new().prefix(".private-").tempfile_in(dir.path()).unwrap();
     assert!(name(file.path()).starts_with(".private-"));
@@ -125,6 +139,7 @@ fn the_builder() {
 #[test]
 fn a_missing_parent() {
     let error = tempfile::tempdir_in("/nonexistent").unwrap_err();
+    #[cfg(unix)]
     assert!(error.to_string().starts_with("No such file or directory (os error 2) at path \"/nonexistent/.tmp"), "{error}");
     assert_eq!((error.kind(), error.raw_os_error()), (std::io::ErrorKind::NotFound, None));
 }

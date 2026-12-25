@@ -75,7 +75,7 @@ async fn fetch_from(
 }
 
 /// Lowercase hex SHA-256 of a file, read in pieces: the model has 177 MB.
-fn sha256_file(path: &Path) -> std::io::Result<String> {
+pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     let mut file = std::fs::File::open(path)?;
     let mut context = ring::digest::Context::new(&ring::digest::SHA256);
     let mut block = vec![0u8; 1 << 20];

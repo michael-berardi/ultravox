@@ -3,7 +3,7 @@
 #include "../c/phonon.c"
 #include "check.h"
 
-static char dir[64], models[1024], fixtures[1024], libraries[1024];
+static char dir[700], models[1024], fixtures[1024], libraries[1024];
 
 static void half_precision(void) {
     CHECK(half(0x3c00) == 1 && half(0xc000) == -2 && half(0) == 0 && fabsf(half(1) - 5.9604645e-8f) < 1e-12f && isinf(half(0x7c00)));
@@ -84,7 +84,8 @@ static void features_match_rust(void) {
     float *f = uv_mel_run(m, x, n, &frames);
     uint8_t digest[32];
     char hex[65];
-    CC_SHA256(f, (CC_LONG)(frames * UV_MELS * sizeof(float)), digest);
+    uv_sha256 sum;
+    uv_sha256_begin(&sum), uv_sha256_add(&sum, f, frames * UV_MELS * sizeof(float)), uv_sha256_end(&sum, digest);
     for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
     CHECK(!strcmp(hex, "f86a56288e10dab8a7b2adafc4c8696c88de3164fe533bc7595e1e29056250a1"), "%s, %zu frames", hex, frames);
     free(f), free(x), uv_mel_free(m);
@@ -100,7 +101,7 @@ static void pinned_libraries(void) {
     }
 }
 static void refuses_other_libraries(void) {
-    char path[2][PATH_MAX], file[128];
+    char path[2][UV_PATH], file[800];
     uv_error err;
     uv_speech_library_dir(NULL);
     CHECK(!library_paths(path, &err) && err.code == UV_ERR_NATIVE);
@@ -117,7 +118,7 @@ static void refuses_other_libraries(void) {
     CHECK(library_paths(path, &err));
 }
 static void damaged_model(void) {
-    char path[128];
+    char path[800];
     snprintf(path, sizeof path, "%s/model.fermion", dir);
     static const char *const good = "{\"format\":\"fermion-five-value-parakeet-v1\",\"index\":[{\"n\":\"a.weight\",\"k\":\"fp16\",\"b\":4,\"shape\":[1,2]}]}";
     struct { const char *json; uint64_t claim; int extra; const char *cause; } t[] = {
@@ -161,12 +162,21 @@ static void texts_match_rust(void) {
         uv_free(text);
     }
 }
+/* strcasestr, which Windows lacks; `want` is lower case. */
+static bool has(const char *text, const char *want) {
+    size_t n = strlen(want);
+    for (;; text++) {
+        size_t i = 0;
+        while (i < n && (text[i] | (text[i] >= 'A' && text[i] <= 'Z' ? 32 : 0)) == want[i]) i++;
+        if (i == n || !*text) return i == n;
+    }
+}
 static void edge(const char *name, const float *x, size_t n, float gain, const char *want) {
-    char path[128];
+    char path[800];
     uv_error err = {0};
     uv_wav w;
     snprintf(path, sizeof path, "%s/edge.wav", dir);
-    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    int fd = uv_open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
     uv_wav_begin(&w, fd, 16000, false, &err);
     for (size_t i = 0; i < n; i++) {
         float v = x[i] * gain;
@@ -175,7 +185,7 @@ static void edge(const char *name, const float *x, size_t n, float gain, const c
     }
     uv_wav_end(&w, &err), close(fd);
     char *text = uv_transcribe(models, path, NULL, &err);
-    CHECK(text && *text && strcasestr(text, want), "%s: %s", name, text ? text : err.text);
+    CHECK(text && *text && has(text, want), "%s: %s", name, text ? text : err.text);
     uv_free(text), unlink(path);
 }
 static void quiet_and_cut_off_speech(void) {
@@ -205,7 +215,7 @@ static void *user(void *ctx) {
         uv_free(text);
         if (ctx && i % 3 == 1) uv_speech_unload();
     }
-    return (void *)wrong;
+    return (void *)(intptr_t)wrong;
 }
 static void many_callers_and_unloading(void) {
     pthread_t t[4];
@@ -213,7 +223,7 @@ static void many_callers_and_unloading(void) {
     for (int i = 0; i < 4; i++) {
         void *wrong;
         pthread_join(t[i], &wrong);
-        CHECK(!wrong, "%ld wrong texts", (long)wrong);
+        CHECK(!wrong, "%d wrong texts", (int)(intptr_t)wrong);
     }
     uv_error err;
     CHECK(uv_speech_prepare(models, &err) && slot && slot->users == 1);
@@ -227,7 +237,7 @@ int main(int argc, char **argv) {
     snprintf(libraries, sizeof libraries, "%s", argc > 2 ? argv[2] : "../third_party/phonon2");
     if (given) strlcpy(models, given, sizeof models);
     else snprintf(models, sizeof models, "%s/Library/Application Support/com.paretocybernetics.ultravox/models", home ? home : "");
-    strcpy(dir, "/tmp/uv-speech-XXXXXX"), mkdtemp(dir);
+    temp_dir(dir, sizeof dir, "speech");
     TEST(half_precision); TEST(five_values); TEST(six_bits); TEST(json); TEST(windows); TEST(features_match_rust); TEST(pinned_libraries); TEST(refuses_other_libraries); TEST(damaged_model);
     uv_error err;
     CHECK(!uv_speech_prepare(dir, &err) && err.code == UV_ERR_MODEL); SAYS(err, "is not downloaded");

@@ -51,8 +51,10 @@ Automatic checks use only the anonymous public feed. In an official build with a
 
 - Every download is checked against its immutable SHA-256 manifest before anything is replaced.
 - On macOS the new bundle must also carry the canonical Developer ID, sealed code, the designated requirement and a stapled notarization ticket.
+- On Linux the new AppImage replaces the running one in one step. The old file stays beside it as `.previous`, and comes back if the new version does not start.
+- On Windows the setup program from the release runs silently and starts UltraVox again.
 - The previous app is kept until the new one is in place. A failed verification or install leaves the installed version untouched and shows the cause.
-- Downloads go to a temporary folder (`ultravox-update-…` in the system temp directory) that is deleted on success and on every failure.
+- Downloads go to a temporary folder (`ultravox-update-…` in the system temp directory) that is deleted on success and on every failure. On Windows the setup program cannot delete itself, so its folder goes a minute after the new version starts.
 - The one rollback copy of the previous version (`.UltraVox.previous-<id>.app` beside the app) is deleted once the new version has run for a minute.
 
 Download requests to `github.com` send the User-Agent `ultravox-updater/<version>`. They happen only when you click **Install Update** or **Update**, or when **Install updates automatically** is on.

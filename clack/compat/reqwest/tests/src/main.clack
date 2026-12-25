@@ -11,11 +11,16 @@ fn main() {}
 
 struct Server {
     // Its standard input: the server ends when this program does.
-    _child: std::process::Child,
+    _child: Option<std::process::Child>,
     ports: Value,
 }
 
 static SERVER: LazyLock<Server> = LazyLock::new(|| {
+    if let Ok(raw) = std::env::var("REQWEST_TEST_PORTS") {
+        if !raw.is_empty() {
+            return Server { _child: None, ports: serde_json::from_str(&raw).expect("invalid REQWEST_TEST_PORTS") };
+        }
+    }
     let mut child = std::process::Command::new("python3")
         .arg("server.py")
         .stdin(std::process::Stdio::piped())
@@ -25,7 +30,7 @@ static SERVER: LazyLock<Server> = LazyLock::new(|| {
     let mut line = String::new();
     let mut lines = std::io::BufReader::new(child.stdout.take().unwrap());
     lines.read_line(&mut line).unwrap();
-    Server { _child: child, ports: serde_json::from_str(&line).expect("server.py did not start") }
+    Server { _child: Some(child), ports: serde_json::from_str(&line).expect("server.py did not start") }
 });
 
 fn port(name: &str) -> i64 { SERVER.ports[name].as_i64().unwrap() }
@@ -68,12 +73,12 @@ fn shown(r: &Result<Url, reqwest::url::ParseError>) -> Value {
     }
 }
 
-// urls.jsonl: [input, base, what the url crate 2.5.8 answers, what the standard says where that is something else (three rows)].
+// urls.txt: [input, base, what the url crate 2.5.8 answers, what the standard says where that is something else (three rows)].
 #[test]
 fn urls_as_the_url_crate_reads_them() {
     let mut rows = 0;
     let mut wrong: Vec<String> = Vec::new();
-    for line in include_str!("../urls.jsonl").lines() {
+    for line in include_str!("../urls.txt").lines() {
         let row: Value = serde_json::from_str(&line).unwrap();
         let input = row[0].as_str().unwrap();
         let got = match row[1].as_str() {
@@ -606,9 +611,12 @@ async fn no_connection() {
     let client = quiet();
     let start = start_now();
     let error = error_of(client.get(format!("http://127.0.0.1:{}/hush?hush", port("closed")))).await;
-    took(start, 0, 1500);
+    took(start, 0, if cfg!(windows) { 3500 } else { 1500 });  // Windows itself asks a closed port again for two seconds
     assert!(refused(&error) && error.is_connect() && error.is_request() && !error.is_timeout());
+    #[cfg(target_os = "macos")]
     assert_eq!(whole(&error), format!("error sending request for url (http://127.0.0.1:{}): client error (Connect): tcp connect error: Connection refused (os error 61)", port("closed")));
+    #[cfg(not(target_os = "macos"))]
+    assert!(whole(&error).starts_with(&format!("error sending request for url (http://127.0.0.1:{}): client error (Connect): tcp connect error:", port("closed"))), "{}", whole(&error));
     // .invalid never has an address (RFC 6761).
     let error = error_of(client.get("http://ultraterm.invalid/")).await;
     assert!(error.is_connect() && !refused(&error) && whole(&error).contains("dns error"), "{}", whole(&error));

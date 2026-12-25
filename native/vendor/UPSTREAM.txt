@@ -3,12 +3,21 @@ Unchanged files from these releases. Only what a decoder or a demuxer needs is h
 libogg 1.3.6      github.com/xiph/ogg      tag v1.3.6, commit be05b13e98b048f0b5a0f5fa8ce514d56db5f822   BSD 3-clause (COPYING)
 libvorbis 1.3.7   github.com/xiph/vorbis   tag v1.3.7, commit 0657aee69dec8508a0011f47f3b69d7538e9d262   BSD 3-clause (COPYING)
 zstd 1.5.7        github.com/facebook/zstd   tag v1.5.7   BSD 3-clause (LICENSE); zstddeclib.c is the output of its build/single_file_libs/create_single_file_decoder.sh
+opus 1.6.1        downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz   BSD 3-clause (COPYING)
+dr_mp3 0.7.4      github.com/mackron/dr_libs   dr_mp3.h   public domain or MIT-0 (end of the file)
 nestegg           github.com/mozilla/nestegg   commit 767aab25013acefbdcc6d68a2a7a2c9081303e3f (no releases)   ISC (LICENSE)
 
 The files of libogg and libvorbis are the same as in the release archives of downloads.xiph.org:
 5c8253428e181840cd20d41f3ca16557a9cc04bad4a3d04cce84808677fa1061  libogg-1.3.6.tar.xz
 b33cc4934322bcbf6efcbacf49e3ca01aadbea4114ec9589d1b1e9d20f72954b  libvorbis-1.3.7.tar.xz
 eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3  zstd-1.5.7.tar.gz
+6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1  opus-1.6.1.tar.gz
+f5c8020eeebb79877184432efdd2651f24869f5bb8f379d45450fd0aed1ee915  dr_mp3.h
+
+Written here, not from these releases: libogg/include/ogg/config_types.h, which configure would make on Linux, and aac/tables.h, the code
+words of the AAC standard laid out anew from vo-aacenc (github.com/mstorsjo/vo-aacenc, commit a277487e051e92e99a532294eed3c673f4d879f2,
+Apache License 2.0, aac/LICENSE).
 
 Why: the system has no reader for Ogg, Matroska and WebM and no Vorbis decoder. The speech model comes as .tar.zst. Opus, AAC, MP3, FLAC, ALAC and PCM packets
-from these containers go to the system's codecs. To update, replace the files, change this list and run tests/run.sh.
+from these containers go to the system's codecs on macOS. Linux and Windows have none to rely on: opus and dr_mp3 are only built there, and
+the decoders of AAC, ALAC and FLAC are our own (c/aac.c, c/alac.c, c/flac.c). To update, replace the files, change this list and run tests/run.sh.

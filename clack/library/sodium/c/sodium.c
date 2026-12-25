@@ -1,3 +1,4 @@
+extern void clack_free(void *);
 /* One translation unit: the unchanged libsodium files in ../libsodium, then the calls that Clack makes.
  * libsodium's own configure script is not run; what it would have found out is set here. */
 #define __STDC_WANT_LIB_EXT1__ 1
@@ -5,6 +6,7 @@
 
 #define CONFIGURED 1
 #define DEV_MODE 1
+#define SODIUM_STATIC 1
 #if defined(__SIZEOF_INT128__) && !defined(_MSC_VER)
 # define HAVE_TI_MODE 1
 #endif
@@ -36,6 +38,23 @@
 #include "../libsodium/crypto_aead/chacha20poly1305/aead_chacha20poly1305.c"
 #include "../libsodium/crypto_core/ed25519/ref10/ed25519_ref10.c"
 #include "../libsodium/crypto_hash/sha512/cp/hash_sha512_cp.c"
+#undef Ch
+#undef Maj
+#undef SHR
+#undef ROTR
+#undef S0
+#undef S1
+#undef s0
+#undef s1
+#undef RND
+#undef RNDr
+#undef MSCH
+#define Krnd clk_sha256_Krnd
+#define PAD clk_sha256_PAD
+#include "../libsodium/crypto_hash/sha256/cp/hash_sha256_cp.c"
+#undef Krnd
+#undef PAD
+#include "../libsodium/crypto_auth/hmacsha256/auth_hmacsha256.c"
 #include "../libsodium/crypto_sign/ed25519/ref10/keypair.c"
 #include "../libsodium/crypto_sign/ed25519/ref10/sign.c"
 #include "../libsodium/crypto_sign/ed25519/ref10/open.c"
@@ -52,7 +71,7 @@ typedef struct { uint8_t *data; size_t len, cap, elem_size; } Vec;
 static uint8_t *room(Vec *out, size_t n) {
     uint8_t *p = malloc(n ? n : 1);
     if (!p) abort();
-    free(out->data);
+    clack_free(out->data);
     out->data = p;
     out->len = out->cap = n;
     out->elem_size = 1;

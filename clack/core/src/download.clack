@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -99,6 +99,24 @@ pub struct DownloadManager {
     client: reqwest::Client,
     downloads: Arc<Mutex<HashMap<Uuid, DownloadProgress>>>,
     cancel_tokens: Arc<Mutex<HashMap<Uuid, oneshot::Sender<()>>>>,
+    /// How long nothing may arrive before the connection is given up and made anew.
+    stall: Duration,
+}
+
+/// Connections in a row that bring nothing, before a download fails.
+const ATTEMPTS: u32 = 8;
+
+/// Why a connection ended before the file was whole.
+enum Broken {
+    /// Another connection may bring the rest.
+    Interrupted(DownloadError),
+    /// Trying again does not help: cancelled, refused by the server, or the disk.
+    Final(DownloadError),
+}
+
+/// The length of the whole file, of `bytes 100-199/200`.
+fn whole_length(content_range: &str) -> Option<u64> {
+    content_range.rsplit('/').next().and_then(|n| n.trim().parse::<u64>().ok())
 }
 
 /// The in-flight name for a download: the full file name plus `.part`
@@ -133,11 +151,12 @@ impl DownloadManager {
         Self {
             models_dir,
             client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(300))
+                .connect_timeout(Duration::from_secs(30))
                 .build()
                 .unwrap_or_default(),
             downloads: Arc::new(Mutex::new(HashMap::new())),
             cancel_tokens: Arc::new(Mutex::new(HashMap::new())),
+            stall: Duration::from_secs(30),
         }
     }
 
@@ -235,6 +254,7 @@ impl DownloadManager {
         let url = request.url.clone();
         let model_id = request.model_id.clone();
         let id = request.id;
+        let stall = self.stall;
 
         tokio::spawn(async move {
             let result = Self::download_stream(
@@ -242,15 +262,19 @@ impl DownloadManager {
                 url,
                 absolute_path,
                 id,
-                model_id,
+                model_id.clone(),
                 downloads.clone(),
                 rx,
+                stall,
             )
             .await;
 
             cancel_tokens.lock().unwrap().remove(&id);
 
             if let Err(ref e) = result {
+                if !matches!(e, DownloadError::Cancelled) {
+                    eprintln!("{model_id}: {e}");
+                }
                 let mut map = downloads.lock().unwrap();
                 if let Some(entry) = map.get_mut(&id) {
                     match e {
@@ -266,6 +290,8 @@ impl DownloadManager {
         Ok(progress)
     }
 
+    /// Downloads to `<name>.part` and renames that when it is whole. A connection that stalls or drops is made anew
+    /// and goes on where the last one ended, however long the whole takes.
     async fn download_stream(
         client: reqwest::Client,
         url: String,
@@ -274,19 +300,12 @@ impl DownloadManager {
         model_id: String,
         downloads: Arc<Mutex<HashMap<Uuid, DownloadProgress>>>,
         mut cancel_rx: oneshot::Receiver<()>,
+        stall: Duration,
     ) -> Result<(), DownloadError> {
-        let response = client
-            .get(&url)
-            .send()
-            .await
-            .map_err(DownloadError::Request)?;
-        let total = response.content_length();
-
         {
             let mut map = downloads.lock().unwrap();
             let entry = map.get_mut(&id).ok_or(DownloadError::NotFound(id))?;
-            entry.bytes_total = total;
-            entry.model_id = model_id;
+            entry.model_id = model_id.clone();
             entry.state = DownloadState::Downloading;
         }
 
@@ -299,31 +318,38 @@ impl DownloadManager {
         let mut file = tokio::fs::File::create(&part_path).await?;
         crate::private_fs::protect_file(&part_path)?;
         let mut received: u64 = 0;
-
-        let mut response = response;
-        while let Some(chunk) = response.chunk().await.map_err(DownloadError::Request)? {
-            if cancel_rx.try_recv().is_ok() {
-                {
-                    let mut map = downloads.lock().unwrap();
-                    if let Some(entry) = map.get_mut(&id) {
-                        entry.state = DownloadState::Cancelled;
-                    }
-                }
-                let _ = tokio::fs::remove_file(&part_path).await;
-                return Err(DownloadError::Cancelled);
+        let mut total: Option<u64> = None;
+        let mut attempts: u32 = 0;
+        let outcome = loop {
+            let before = received;
+            let broken = match Self::fetch_rest(&client, &url, &mut file, &mut received, &mut total, id, &downloads, &mut cancel_rx, stall).await {
+                Ok(()) => break Ok(()),
+                Err(Broken::Final(error)) => break Err(error),
+                Err(Broken::Interrupted(error)) => error,
+            };
+            attempts = if received > before { 1 } else { attempts + 1 };
+            if attempts >= ATTEMPTS {
+                break Err(broken);
             }
-
-            file.write_all(&chunk).await?;
-            received += chunk.len() as u64;
-
-            let mut map = downloads.lock().unwrap();
-            if let Some(entry) = map.get_mut(&id) {
-                entry.bytes_received = received;
+            eprintln!("{model_id}: download interrupted at {received} bytes ({broken}); going on (attempt {attempts})");
+            let pause = if stall < Duration::from_secs(1) { stall } else { Duration::from_secs(2 * attempts as u64) };
+            let cancelled = tokio::select! {
+                _ = &mut cancel_rx => true,
+                _ = tokio::time::sleep(pause) => false,
+            };
+            if cancelled {
+                break Err(DownloadError::Cancelled);
             }
-        }
-
-        file.flush().await?;
+        };
+        let outcome = match outcome {
+            Ok(()) => file.flush().await.map_err(DownloadError::Io),
+            Err(error) => Err(error),
+        };
         drop(file);
+        if let Err(error) = outcome {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(error);
+        }
 
         tokio::fs::rename(&part_path, &final_path).await?;
 
@@ -331,11 +357,87 @@ impl DownloadManager {
             let mut map = downloads.lock().unwrap();
             if let Some(entry) = map.get_mut(&id) {
                 entry.state = DownloadState::Completed;
-                entry.bytes_received = total.unwrap_or(received);
+                entry.bytes_total = Some(received);
+                entry.bytes_received = received;
             }
         }
 
         Ok(())
+    }
+
+    /// One connection: asks for what is missing after `received` and writes it to `file`.
+    async fn fetch_rest(
+        client: &reqwest::Client,
+        url: &str,
+        file: &mut tokio::fs::File,
+        received: &mut u64,
+        total: &mut Option<u64>,
+        id: Uuid,
+        downloads: &Arc<Mutex<HashMap<Uuid, DownloadProgress>>>,
+        cancel_rx: &mut oneshot::Receiver<()>,
+        stall: Duration,
+    ) -> Result<(), Broken> {
+        let mut request = client.get(url);
+        if *received > 0 {
+            request = request.header(reqwest::header::RANGE, format!("bytes={}-", *received));
+        }
+        let mut response = tokio::select! {
+            _ = &mut *cancel_rx => return Err(Broken::Final(DownloadError::Cancelled)),
+            answer = tokio::time::timeout(stall * 2, request.send()) => match answer {
+                Err(_) => return Err(Broken::Interrupted(DownloadError::Failed("the server does not answer".to_string()))),
+                Ok(Err(error)) => return Err(Broken::Interrupted(DownloadError::Request(error))),
+                Ok(Ok(response)) => response,
+            },
+        };
+        let status = response.status();
+        if !status.is_success() {
+            let error = DownloadError::Failed(format!("the server answered {status}"));
+            let later = status.is_server_error() || status.as_u16() == 408 || status.as_u16() == 429;
+            return Err(if later { Broken::Interrupted(error) } else { Broken::Final(error) });
+        }
+        let goes_on = status == reqwest::StatusCode::PARTIAL_CONTENT;
+        let whole = if goes_on {
+            response.headers().get("content-range").and_then(|v| v.to_str().ok()).and_then(whole_length)
+        } else {
+            response.content_length()
+        };
+        // A server that sends all from the beginning, or a file that is another one now: what is there does not count.
+        if *received > 0 && (!goes_on || whole != *total) {
+            file.set_len(0).await.map_err(|e| Broken::Final(DownloadError::Io(e)))?;
+            file.seek(std::io::SeekFrom::Start(0)).await.map_err(|e| Broken::Final(DownloadError::Io(e)))?;
+            *received = 0;
+            *total = None;
+            if goes_on {
+                return Err(Broken::Interrupted(DownloadError::Failed("the file changed on the server".to_string())));
+            }
+        }
+        *total = whole;
+        if let Some(entry) = downloads.lock().unwrap().get_mut(&id) {
+            entry.bytes_total = whole;
+            entry.bytes_received = *received;
+        }
+
+        loop {
+            let chunk = tokio::select! {
+                _ = &mut *cancel_rx => return Err(Broken::Final(DownloadError::Cancelled)),
+                more = tokio::time::timeout(stall, response.chunk()) => match more {
+                    Err(_) => return Err(Broken::Interrupted(DownloadError::Failed(format!("no data for {} s", stall.as_secs())))),
+                    Ok(Err(error)) => return Err(Broken::Interrupted(DownloadError::Request(error))),
+                    Ok(Ok(chunk)) => chunk,
+                },
+            };
+            let Some(chunk) = chunk else { break };
+            file.write_all(&chunk).await.map_err(|e| Broken::Final(DownloadError::Io(e)))?;
+            *received += chunk.len() as u64;
+            if let Some(entry) = downloads.lock().unwrap().get_mut(&id) {
+                entry.bytes_received = *received;
+            }
+        }
+        match *total {
+            Some(n) if *received != n => Err(Broken::Interrupted(DownloadError::Failed(format!("the connection ended at {} of {n} bytes", *received)))),
+            _ if *received == 0 => Err(Broken::Interrupted(DownloadError::Failed("the server sent an empty file".to_string()))),
+            _ => Ok(()),
+        }
     }
 
     /// Update progress for a download.
@@ -480,5 +582,106 @@ mod tests {
         let progress = manager.start_download(req).await.unwrap();
         assert_eq!(progress.state, DownloadState::Completed);
         assert_eq!(progress.bytes_received, 6);
+    }
+
+    /// A server that gives one answer to each connection, in turn, and tells what was asked for.
+    /// `None` for the bytes: it sends the head and then nothing, with the connection open.
+    fn server(answers: Vec<(&'static str, Option<&'static str>)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/m.bin", listener.local_addr().unwrap());
+        let asked = std::thread::spawn(move || {
+            let mut ranges = Vec::new();
+            for (head, body) in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut said: Vec<u8> = Vec::new();
+                let mut block = [0u8; 1024];
+                while !String::from_utf8_lossy(&said).contains("\r\n\r\n") {
+                    let n = stream.read(&mut block).unwrap();
+                    if n == 0 { break; }
+                    said.extend_from_slice(&block[..n]);
+                }
+                let text = String::from_utf8_lossy(&said).to_string();
+                let range = text.lines().find(|l| l.to_lowercase().starts_with("range:")).unwrap_or("all").to_string();
+                ranges.push(range);
+                stream.write_all(format!("HTTP/1.1 {head}\r\n\r\n{}", body.unwrap_or("")).as_bytes()).unwrap();
+                if body.is_none() {
+                    let _ = stream.read(&mut block);  // until the other side gives up
+                }
+            }
+            ranges
+        });
+        (url, asked)
+    }
+
+    /// Downloads from it; the state in the end, what is in the file, and whether a part was left.
+    async fn fetched(url: String, cancel_after: Option<u64>) -> (DownloadState, Option<String>, bool) {
+        let models_dir = std::env::temp_dir().join(format!("ultravox-test-{}", Uuid::new_v4()));
+        let mut manager = DownloadManager::with_models_dir(models_dir.clone());
+        manager.stall = Duration::from_millis(if cancel_after.is_some() { 60000 } else { 300 });
+        let id = Uuid::new_v4();
+        let request = ModelDownload { id, model_id: "m".to_string(), url, destination: PathBuf::from("m.bin") };
+        manager.start_download(request).await.unwrap();
+        if let Some(ms) = cancel_after {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            manager.cancel(id).unwrap();
+        }
+        for _ in 0..500 {
+            let state = manager.get(id).unwrap().state;
+            let part = models_dir.join("m.bin.part").exists();
+            if !matches!(state, DownloadState::Queued | DownloadState::Downloading) && !(part && state == DownloadState::Cancelled) { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let state = manager.get(id).unwrap().state;
+        let text = std::fs::read_to_string(models_dir.join("m.bin")).ok();
+        let part = models_dir.join("m.bin.part").exists();
+        let _ = std::fs::remove_dir_all(&models_dir);
+        (state, text, part)
+    }
+
+    #[tokio::test]
+    async fn goes_on_where_a_connection_ended() {
+        let (url, asked) = server(vec![
+            ("200 OK\r\ncontent-length: 10", Some("0123")),
+            ("503 Busy\r\ncontent-length: 4", Some("busy")),
+            ("206 Partial Content\r\ncontent-length: 6\r\ncontent-range: bytes 4-9/10", Some("456789")),
+        ]);
+        assert_eq!(fetched(url, None).await, (DownloadState::Completed, Some("0123456789".to_string()), false));
+        assert_eq!(asked.join().unwrap(), vec!["all".to_string(), "range: bytes=4-".to_string(), "range: bytes=4-".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn gives_up_a_connection_that_stalls() {
+        let (url, asked) = server(vec![("200 OK\r\ncontent-length: 10", None), ("200 OK\r\ncontent-length: 10", Some("0123456789"))]);
+        assert_eq!(fetched(url, None).await, (DownloadState::Completed, Some("0123456789".to_string()), false));
+        assert_eq!(asked.join().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn begins_anew_when_the_server_does() {
+        let (url, asked) = server(vec![("200 OK\r\ncontent-length: 10", Some("0123")), ("200 OK\r\ncontent-length: 5", Some("other"))]);
+        assert_eq!(fetched(url, None).await, (DownloadState::Completed, Some("other".to_string()), false));
+        asked.join().unwrap();
+        let (url, asked) = server(vec![
+            ("200 OK\r\ncontent-length: 10", Some("0123")),
+            ("206 Partial Content\r\ncontent-length: 1\r\ncontent-range: bytes 4-4/5", Some("r")),
+            ("200 OK\r\ncontent-length: 5", Some("other")),
+        ]);
+        assert_eq!(fetched(url, None).await, (DownloadState::Completed, Some("other".to_string()), false));
+        asked.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_error_page_is_no_model() {
+        let (url, asked) = server(vec![("404 Not Found\r\ncontent-length: 9", Some("not found"))]);
+        assert_eq!(fetched(url, None).await, (DownloadState::Failed, None, false));
+        asked.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn is_cancelled_while_nothing_arrives() {
+        let (url, asked) = server(vec![("200 OK\r\ncontent-length: 10", None)]);
+        assert_eq!(fetched(url, Some(300)).await, (DownloadState::Cancelled, None, false));
+        asked.join().unwrap();
     }
 }

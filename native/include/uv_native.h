@@ -1,5 +1,5 @@
-/* UltraVox native layer: microphone capture, media decoding and the Phonon-2 speech engine.
- * Plain C, macOS 14+ on Apple silicon. Strings are UTF-8. Every call may come from any thread unless noted.
+/* UltraVox native layer: microphone capture, media decoding and the speech engines.
+ * Plain C, for macOS 14+ on Apple silicon, and Linux and Windows on x86-64. Strings are UTF-8. Every call may come from any thread unless noted.
  * A call that fails returns NULL, false or -1 and fills `err` (which may be NULL). */
 #ifndef UV_NATIVE_H
 #define UV_NATIVE_H
@@ -26,7 +26,8 @@ enum {
     UV_ERR_NATIVE = 22,
     UV_ERR_AUDIO = 23,
     UV_ERR_DOWNLOAD = 24,
-    UV_ERR_CANCELLED = 25
+    UV_ERR_CANCELLED = 25,
+    UV_ERR_WHISPER = 26       /* all errors of uv_whisper_transcribe but UV_ERR_CANCELLED */
 };
 typedef struct uv_error { int32_t code; char text[2048]; } uv_error;
 
@@ -90,6 +91,7 @@ typedef struct uv_source {
     bool (*default_input)(void *ctx, uv_input *out, uv_error *err);
     void *(*open)(void *ctx, const uv_input *in, uint32_t rate, uint32_t channels, uv_sink *sink, uv_error *err);
     void (*close)(void *stream);                          /* no uv_sink call may follow its return */
+    bool (*find)(void *ctx, const char *name, uv_input *out);   /* a device that `list` does not show; may be NULL */
 } uv_source;
 const uv_source *uv_system_source(void);
 uv_recorder *uv_recorder_new_with(const uv_source *source);
@@ -109,6 +111,19 @@ char *uv_transcribe(const char *models_dir, const char *path, const char *record
 void uv_speech_cancel(const char *recording_id);
 /* Why a file gave no text, in plain words; free with uv_free. */
 char *uv_explain_empty(const char *path);
+#ifndef __APPLE__
+/* The multilingual model, whisper.cpp on the processor: a ggml model file and any media file; free the text with uv_free. The model
+ * is loaded for this run only. One runs at a time. `recording_id` as above; a cancelled run ends within a moment. */
+typedef struct uv_whisper_options {
+    const char *language;             /* "de"; NULL, "" or "auto": the model finds out */
+    const char *prompt;               /* words it should expect, or NULL */
+    bool translate;                   /* to English */
+    bool suppress_blank, timestamps, beam_search;
+    float temperature, no_speech_threshold;
+    int32_t beam_size;
+} uv_whisper_options;
+char *uv_whisper_transcribe(const char *model, const char *path, const uv_whisper_options *options, const char *recording_id, uv_error *err);
+#endif
 /* Frees the engine; the next transcription loads it again. About half of the memory goes back at once, the system reclaims
  * the rest when it needs it. */
 void uv_speech_unload(void);

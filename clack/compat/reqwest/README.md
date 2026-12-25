@@ -22,4 +22,4 @@ HTTPS goes through macOS's Network.framework, not through the libcurl that Clack
 
     (cd tests && clack test)
 
-`tests/server.py` is the server and makes its own certificates. `tests/urls.jsonl` has 249 addresses with the answers of url 2.5.8.
+`tests/server.py` is the server and makes its own certificates. `tests/urls.txt` has 249 addresses with the answers of url 2.5.8.

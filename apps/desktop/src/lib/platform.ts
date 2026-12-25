@@ -53,11 +53,17 @@ export async function listen<T>(event: string, handler: EventCallback<T>): Promi
   return on(event, handler);
 }
 
-export function getCurrentWindow(): { label: string; startDragging(): Promise<void> } {
+export function getCurrentWindow(): {
+  label: string;
+  startDragging(): Promise<void>;
+  /** The colors of the title bar that the system draws. */
+  setTheme(theme: "light" | "dark"): Promise<void>;
+} {
   return {
     // Bezel has no synchronous label lookup, so it travels in the URL.
     label: new URLSearchParams(window.location.search).get("window") ?? "main",
     startDragging: () => invoke<void>("bezel.window.startDragging", {}),
+    setTheme: (value) => invoke<void>("bezel.window.setTheme", { value }),
   };
 }
 

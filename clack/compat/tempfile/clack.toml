@@ -1,4 +1,8 @@
 [package]
 name = "tempfile"
 version = "3.27.0"
-description = "The part of the tempfile crate that UltraTerm uses. macOS and Linux."
+description = "The part of the tempfile crate that UltraTerm uses. macOS, Linux, and Windows."
+
+[build]
+windows_c_sources = ["c/rand_windows.c"]
+windows_link_libs = ["bcrypt"]

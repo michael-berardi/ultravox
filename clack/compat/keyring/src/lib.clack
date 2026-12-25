@@ -1,5 +1,6 @@
-//! The part of keyring 3 (apple-native) that UltraTerm uses, under the same names. As the crate does: generic passwords by service
-//! and account in the user's default keychain, so items made by either one are the items of the other.
+//! The part of keyring 3 that UltraTerm/UltraVox uses, under the same names.
+//! Uses macOS Keychain, Linux Secret Service, and Windows Credential Manager with the exact
+//! item attributes and password encoding of Rust keyring 3.6.3.
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -28,7 +29,7 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 pub mod credential {
-    /// A store for one secret. `keyring` has one for the Keychain; a program can give `Entry` its own.
+    /// A store for one secret. `keyring` has one for the OS store; a program can give `Entry` its own.
     pub trait CredentialApi {
         fn set_secret(&self, secret: &[u8]) -> crate::Result<()>;
         fn get_secret(&self) -> crate::Result<Vec<u8>>;
@@ -41,9 +42,9 @@ pub mod credential {
 
 /// The text, or `BadEncoding` with the bytes.
 fn decoded(mut bytes: Vec<u8>) -> Result<String> {
-    let text = match std::str::from_utf8(&bytes) {
-        Ok(text) => text.to_string(),
-        Err(_) => return Err(Error::BadEncoding(bytes)),
+    let text = match keychain::decode_utf8(&bytes) {
+        Some(text) => text,
+        None => return Err(Error::BadEncoding(bytes)),
     };
     keychain::wipe(&mut bytes);
     Ok(text)
@@ -96,9 +97,7 @@ impl Item {
             keychain::at(self.file.as_str())
         }
     }
-}
 
-impl credential::CredentialApi for Item {
     fn set_secret(&self, secret: &[u8]) -> Result<()> {
         let mut bytes = secret.to_vec();
         let done = self.store().set_secret(self.service.as_str(), self.account.as_str(), &bytes);
@@ -126,9 +125,44 @@ impl credential::CredentialApi for Item {
     }
 }
 
+#[cfg(windows)]
+fn item_set_password(item: &Item, password: &str) -> Result<()> {
+    let mut bytes = keychain::encode_utf16le(password);
+    let done = item.set_secret(&bytes);
+    keychain::wipe(&mut bytes);
+    done
+}
+
+#[cfg(not(windows))]
+fn item_set_password(item: &Item, password: &str) -> Result<()> {
+    item.set_secret(password.as_bytes())
+}
+
+#[cfg(windows)]
+fn item_get_password(item: &Item) -> Result<String> {
+    let mut bytes = item.get_secret()?;
+    match keychain::decode_utf16le(&bytes) {
+        Some(text) => {
+            keychain::wipe(&mut bytes);
+            Ok(text)
+        }
+        None => Err(Error::BadEncoding(bytes)),
+    }
+}
+
+#[cfg(not(windows))]
+fn item_get_password(item: &Item) -> Result<String> {
+    decoded(item.get_secret()?)
+}
+
+enum Store {
+    Platform(Item),
+    Custom(Box<dyn credential::CredentialApi + Send + Sync>),
+}
+
 /// One secret, named by a service and a user.
 pub struct Entry {
-    inner: Box<dyn credential::CredentialApi + Send + Sync>,
+    inner: Store,
 }
 
 fn item(file: &str, service: &str, user: &str) -> Result<Entry> {
@@ -138,17 +172,16 @@ fn item(file: &str, service: &str, user: &str) -> Result<Entry> {
     if user.is_empty() {
         return Err(Error::Invalid("user".to_string(), "cannot be empty".to_string()));
     }
-    let made: Box<dyn credential::CredentialApi + Send + Sync> = Box::new(Item { file: file.to_string(), service: service.to_string(), account: user.to_string() });
-    Ok(Entry { inner: made })
+    Ok(Entry { inner: Store::Platform(Item { file: file.to_string(), service: service.to_string(), account: user.to_string() }) })
 }
 
 impl Entry {
-    /// The item in the user's default (login) keychain. Nothing is read or written until it is asked for.
+    /// The item in the user's default credential store. Nothing is read or written until it is asked for.
     pub fn new(service: &str, user: &str) -> Result<Entry> {
         item("", service, user)
     }
 
-    /// The same item in the keychain file at `path`, which has to exist. Not in the crate; the tests use it.
+    /// The same item in the keychain file at `path`, which has to exist (macOS).
     pub fn new_in_file(path: &str, service: &str, user: &str) -> Result<Entry> {
         if path.is_empty() {
             return Err(Error::Invalid("target".to_string(), "cannot be empty".to_string()));
@@ -157,26 +190,41 @@ impl Entry {
     }
 
     pub fn new_with_credential(credential: Box<dyn credential::CredentialApi + Send + Sync>) -> Entry {
-        Entry { inner: credential }
+        Entry { inner: Store::Custom(credential) }
     }
 
     pub fn set_password(&self, password: &str) -> Result<()> {
-        self.inner.set_password(password)
+        match &self.inner {
+            Store::Platform(it) => item_set_password(it, password),
+            Store::Custom(c) => c.set_password(password),
+        }
     }
 
     pub fn set_secret(&self, secret: &[u8]) -> Result<()> {
-        self.inner.set_secret(secret)
+        match &self.inner {
+            Store::Platform(it) => it.set_secret(secret),
+            Store::Custom(c) => c.set_secret(secret),
+        }
     }
 
     pub fn get_password(&self) -> Result<String> {
-        self.inner.get_password()
+        match &self.inner {
+            Store::Platform(it) => item_get_password(it),
+            Store::Custom(c) => c.get_password(),
+        }
     }
 
     pub fn get_secret(&self) -> Result<Vec<u8>> {
-        self.inner.get_secret()
+        match &self.inner {
+            Store::Platform(it) => it.get_secret(),
+            Store::Custom(c) => c.get_secret(),
+        }
     }
 
     pub fn delete_credential(&self) -> Result<()> {
-        self.inner.delete_credential()
+        match &self.inner {
+            Store::Platform(it) => it.delete_credential(),
+            Store::Custom(c) => c.delete_credential(),
+        }
     }
 }

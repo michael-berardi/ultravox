@@ -4,6 +4,8 @@
 # - swift/**/checkouts  upstream FluidAudio
 #                       checkout documentation examples
 # - native/vendor/zstd/  upstream C; the hits are its hash code (data_key)
+# - clack/library/sqlite/vendor/  SQLite's own source, byte for byte
+#                       the file of sqlite.org; the hits are names in its C
 # - placeholder stripe tokens in test fixtures (sequential digits) are
 #   deliberately fake; never add real ones here.
 #
@@ -17,6 +19,7 @@ useDefault = true
 description = "Build output and vendored upstream sources"
 paths = [
   '''(^|/)native/vendor/zstd/zstddeclib\.c$''',
+  '''(^|/)clack/library/sqlite/vendor/sqlite3\.c$''',
   '''swift/.*/\.build/''',
   '''(^|/)\.build/checkouts/''',
 ]

@@ -1,7 +1,7 @@
 [package]
 name = "keychain"
 version = "1.0.0"
-description = "Passwords and secrets in the macOS Keychain: read, save and delete by service and account."
+description = "Passwords and secrets in the OS credential store: macOS Keychain, Linux Secret Service, Windows Credential Manager."
 license = "Apache-2.0"
 
 [dependencies]
@@ -9,4 +9,8 @@ license = "Apache-2.0"
 [build]
 macos_c_sources = ["c/keychain.c"]
 macos_frameworks = ["Security", "CoreFoundation"]
-c_flags = ["-Wno-deprecated-declarations"]
+macos_c_flags = ["-Wno-deprecated-declarations"]
+linux_c_sources = ["c/keychain_linux.c"]
+linux_link_libs = ["dl"]
+windows_c_sources = ["c/keychain_windows.c"]
+windows_link_libs = ["advapi32"]

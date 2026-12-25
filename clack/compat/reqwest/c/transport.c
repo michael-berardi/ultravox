@@ -1,3 +1,4 @@
+extern void clack_free(void *);
 /* One connection to a server, plain or with TLS, through Network.framework. libcurl, which Clack's own HTTP uses, comes with a
  * LibreSSL on macOS that has no hybrid ML-KEM; Network.framework offers X25519MLKEM768 and AES-256 first by itself.
  *
@@ -51,7 +52,7 @@ static void *need(void *p) {
 
 static void set_text(Str *out, const char *text) {
     size_t n = strlen(text);
-    if (out->cap) free(out->data);
+    if (out->cap) clack_free(out->data);
     if (!n) { *out = (Str){"", 0, 0}; return; }
     *out = (Str){memcpy(need(malloc(n + 1)), text, n + 1), n, n};
 }
@@ -367,7 +368,7 @@ int64_t clk_rq_read(int64_t handle, int64_t most, int64_t end, Vec *out, int64_t
             size_t room = out->len + c->in_len;
             uint8_t *grown = need(malloc(room));
             if (out->len) memcpy(grown, out->data, out->len);
-            if (out->cap) free(out->data);
+            if (out->cap) clack_free(out->data);
             out->data = grown;
             out->cap = room;
         }
@@ -419,7 +420,7 @@ bool clk_rq_address(Str text, Vec *out) {
     s[text.len] = 0;
     size_t n = inet_pton(AF_INET, s, bytes) == 1 ? 4 : inet_pton(AF_INET6, s, bytes) == 1 ? 16 : 0;
     if (!n) return false;
-    if (out->cap) free(out->data);
+    if (out->cap) clack_free(out->data);
     *out = (Vec){memcpy(need(malloc(n)), bytes, n), n, n, 1};
     return true;
 }

@@ -51,6 +51,7 @@ fn instant_columns(secs: i64, ns: u32) -> Vec<String> {
     cols
 }
 
+#[cfg(unix)]
 #[test]
 fn instants_in_five_zones() {
     let all = rows("T");
@@ -87,6 +88,7 @@ fn local_line(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> String {
     format!("{}\t{}\t{}", one, early, late)
 }
 
+#[cfg(unix)]
 #[test]
 fn local_times_with_gaps_and_repeats() {
     let all = rows("L");
@@ -202,6 +204,7 @@ fn newer(now: DateTime<Utc>, value: Option<&str>) -> bool {
 
 #[test]
 fn shapes_in_use() {
+    #[cfg(unix)]
     set_zone("Europe/Berlin");
     let now = Local::now();
     let (start, end) = window_bounds(&now).unwrap();

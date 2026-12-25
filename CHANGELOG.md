@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.15.0 (2026-12-25)
+
+- UltraVox for Windows and Linux is back, without Rust: the same app as on the Mac, on Bezel's window for each system. Windows 10 and 11, and Linux from Ubuntu 22.04, on 64-bit Intel and AMD processors.
+- Windows and Linux: transcription in other languages finds the language by itself again. With the language on automatic, the versions before gave no text.
+- Windows and Linux: cancelling now stops a transcription in another language too, and Whisper also runs on processors without AVX2.
+- Windows and Linux: English transcription, media files (MP3, M4A, FLAC, Ogg, Opus, WebM and more), history, dictionary, Pro licenses in the system's credential store, and updates in the app work as on the Mac.
+- A model download goes on by itself after a dropped or stalled connection, takes as long as it needs, and can be cancelled while nothing arrives. Before, Whisper models had to arrive whole within five minutes, and an error page of the server could be saved as a model.
+- Windows: connections are checked by Windows itself, so they also work on a new computer that does not have all root certificates yet.
+- Windows and Linux: the title bar follows UltraVox's theme, and starting UltraVox again shows the window of the one that runs.
+- Linux: an update replaces the AppImage in one step, also when the download folder is on another disk, and the previous version comes back if the new one does not start.
+- Windows: an update installs silently and starts UltraVox again.
+
 ## 0.14.0 (2026-12-25)
 
 - UltraVox no longer contains Rust. The app behind the window is written in Clack and runs on Bezel instead of Tauri. The interface, your settings, history, models, shortcuts and macOS permissions stay as they are.

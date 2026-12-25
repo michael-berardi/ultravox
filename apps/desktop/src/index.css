@@ -142,12 +142,17 @@ body {
   justify-content: space-between;
   gap: 12px;
   min-height: 40px;
-  padding: 5px 12px 5px 80px;
+  padding: 5px 12px;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg);
   -webkit-app-region: drag;
   position: relative;
   z-index: 10;
+}
+
+/* Room for the Mac's window buttons, which are in the page. */
+:root[data-chrome="traffic-lights"] .header {
+  padding-left: 80px;
 }
 
 .header-title {

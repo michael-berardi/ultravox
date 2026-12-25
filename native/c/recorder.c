@@ -1,15 +1,9 @@
 /* Recording: one thread per recording takes samples from a source (the system's microphones, or a test's own) through a
  * lock-free ring and writes a mono float WAV. */
 #include "uv_internal.h"
-#include <dispatch/dispatch.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <math.h>
-#include <pthread.h>
 #include <stdatomic.h>
-#include <sys/stat.h>
 #include <time.h>
-#include <unistd.h>
 
 enum { RING_SECONDS = 11, STARTUP_MS = 10000, WAKE_MS = 100 };   /* the writer may stall this long before audio is lost */
 enum { IDLE, STARTING, RUNNING, ENDED, ABANDONED };              /* ABANDONED: a start that timed out and is still shutting down */
@@ -23,7 +17,7 @@ struct uv_sink {
     _Atomic float level;
     _Atomic int failed;                 /* 1: `why` is being written, 2: it can be read */
     char why[512];
-    dispatch_semaphore_t wake;
+    uv_sem *wake;
 };
 
 struct uv_recorder {
@@ -66,7 +60,7 @@ void uv_sink_failed(uv_sink *s, const char *why) {
     if (!atomic_compare_exchange_strong(&s->failed, &none, 1)) return;
     strlcpy(s->why, why, sizeof s->why);
     atomic_store(&s->failed, 2);
-    dispatch_semaphore_signal(s->wake);
+    uv_sem_signal(s->wake);
 }
 
 /* ---- The worker ---- */
@@ -113,9 +107,11 @@ static bool find_input(uv_recorder *r, uv_input *in, uv_error *err) {
     }
     int32_t i = 0;
     while (i < n && strcmp(list[i].name, name)) i++;
-    if (i < n) *in = list[i];
+    bool found = i < n;
+    if (found) *in = list[i];
+    else if (n >= 0 && source->find) found = source->find(source->ctx, name, in);
     free(list);
-    return n >= 0 && (i < n || uv_fail(err, UV_ERR_DEVICE, "input device not found: %s", name));
+    return n >= 0 && (found || uv_fail(err, UV_ERR_DEVICE, "input device not found: %s", name));
 }
 
 /* The wanted format where the device has it, else the device's own; the resampler does the rest. */
@@ -128,11 +124,11 @@ static bool choose_format(const uv_recorder *r, const uv_input *in, uint32_t *ra
 }
 
 static int create_private(const char *path, uv_error *err) {
-    struct stat st;
-    int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+    uv_stat st;
+    int fd = uv_open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
     if (fd < 0 && errno != ELOOP) return uv_fail(err, UV_ERR_FORMAT, "wav writer: %s (os error %d)", strerror(errno), errno), -1;
-    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode)) uv_fail(err, UV_ERR_IO, "not a private file: %s", path);
-    else if (fchmod(fd, 0600) || ftruncate(fd, 0)) uv_fail_errno(err, errno);
+    if (fd < 0 || uv_stat_fd(fd, &st) || !st.file) uv_fail(err, UV_ERR_IO, "not a private file: %s", path);
+    else if (uv_private_file(fd) || ftruncate(fd, 0)) uv_fail_errno(err, errno);
     else return fd;
     if (fd >= 0) close(fd);
     return -1;
@@ -161,7 +157,7 @@ static bool capture(uv_recorder *r, Capture *c, uv_error *err) {
     }
     bool started = ok;   /* from here on the file belongs to the caller */
     while (ok && atomic_load(&s->failed) != 2 && !atomic_load(&r->stop)) {
-        dispatch_semaphore_wait(s->wake, dispatch_time(DISPATCH_TIME_NOW, (int64_t)WAKE_MS * 1000000));
+        uv_sem_wait(s->wake, WAKE_MS);
         ok = drain(s, c, err);
     }
     r->source->close(stream);
@@ -173,7 +169,7 @@ static bool capture(uv_recorder *r, Capture *c, uv_error *err) {
     if (ok && dropped) ok = uv_fail(err, UV_ERR_FORMAT, "audio capture buffer overflowed; dropped %u chunks", dropped);
     ok = ok && uv_wav_end(&c->wav, err);
     if (fd >= 0) close(fd);
-    if (fd >= 0 && !started) unlink(r->path);
+    if (fd >= 0 && !started) uv_unlink(r->path);
     r->result.duration_ms = c->frames * 1000 / r->rate;
     return ok;
 }
@@ -182,13 +178,13 @@ static void unref(uv_recorder *r) {
     if (atomic_fetch_sub(&r->refs, 1) != 1) return;
     pthread_mutex_destroy(&r->lock);
     pthread_cond_destroy(&r->changed);
-    dispatch_release(r->sink.wake);
+    uv_sem_free(r->sink.wake);
     free(r);
 }
 
 static void *work(void *ctx) {
     uv_recorder *r = ctx;
-    pthread_setname_np("ultravox-recorder");
+    uv_name_thread("ultravox-recorder");
     Capture *c = uv_alloc(sizeof *c);
     bool ok = capture(r, c, &r->err);
     uv_resampler_free(&c->resampler);
@@ -211,40 +207,45 @@ uv_recorder *uv_recorder_new_with(const uv_source *source) {
     atomic_store(&r->refs, 1);
     pthread_mutex_init(&r->lock, NULL);
     pthread_cond_init(&r->changed, NULL);
-    r->sink.wake = dispatch_semaphore_create(0);
+    r->sink.wake = uv_sem_new();
     return r;
 }
 uv_recorder *uv_recorder_new(void) { return uv_recorder_new_with(uv_system_source()); }
 void uv_recorder_startup_limit(uv_recorder *r, uint32_t ms) { r->startup_ms = ms; }
 
+/* 0, or an errno. */
+static int make_dirs(char *dir) {
+    uv_stat st;
+    if (!uv_mkdir(dir, 0777) || !uv_stat_path(dir, true, &st)) return 0;
+    char *end = errno == ENOENT ? uv_last_slash(dir) : NULL, was;
+    if (!end || end == dir) return errno;
+    was = *end, *end = 0;
+    int rc = make_dirs(dir);
+    *end = was;
+    return rc || !uv_mkdir(dir, 0777) || errno == EEXIST ? rc : errno;
+}
 static bool private_parent(const char *path, uv_error *err) {
     char dir[4096];
-    struct stat st;
+    uv_stat st;
     if (strlcpy(dir, path, sizeof dir) >= sizeof dir) return uv_fail_errno(err, ENAMETOOLONG);
-    char *end = strrchr(dir, '/');
+    char *end = uv_last_slash(dir);
     if (!end || end == dir) return true;
     *end = 0;
-    for (char *p = dir + 1; p <= end; p++)
-        if (p == end || *p == '/') {
-            *p = 0;
-            if (mkdir(dir, 0777) && errno != EEXIST && stat(dir, &st)) return uv_fail_errno(err, errno);
-            if (p != end) *p = '/';
-        }
-    if (lstat(dir, &st)) return uv_fail_errno(err, errno);
-    if (S_ISLNK(st.st_mode)) return true;       /* the user's own layout */
-    if (!S_ISDIR(st.st_mode)) return uv_fail(err, UV_ERR_IO, "not a private directory: %s", dir);
-    return (st.st_mode & 0777) == 0700 || !chmod(dir, 0700) || uv_fail_errno(err, errno);
+    int rc = make_dirs(dir);
+    if (rc) return uv_fail_errno(err, rc);
+    if (uv_stat_path(dir, false, &st)) return uv_fail_errno(err, errno);
+    if (st.link) return true;                   /* the user's own layout */
+    if (!st.dir) return uv_fail(err, UV_ERR_IO, "not a private directory: %s", dir);
+    return !uv_private_dir(dir) || uv_fail_errno(err, errno);
 }
 
 static void request_stop(uv_recorder *r) {
     atomic_store(&r->stop, true);
-    dispatch_semaphore_signal(r->sink.wake);
+    uv_sem_signal(r->sink.wake);
 }
 
 bool uv_recorder_start(uv_recorder *r, const char *path, const char *device, uint32_t rate, uint16_t channels, uint64_t *start_time_ms, uv_error *err) {
     struct timespec now;
-    pthread_attr_t attr;
-    pthread_t thread;
     pthread_mutex_lock(&r->lock);
     int state = atomic_load(&r->state);
     bool ok = state == IDLE;
@@ -256,7 +257,7 @@ bool uv_recorder_start(uv_recorder *r, const char *path, const char *device, uin
     }
     uv_sink *s = &r->sink;
     atomic_store(&s->written, 0), atomic_store(&s->read, 0), atomic_store(&s->dropped, 0), atomic_store(&s->level, 0), atomic_store(&s->failed, 0);
-    while (!dispatch_semaphore_wait(s->wake, DISPATCH_TIME_NOW)) {}
+    while (uv_sem_wait(s->wake, 0)) {}
     clock_gettime(CLOCK_REALTIME, &now);
     r->result = (uv_recording){.start_time_ms = (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000};
     r->path = strdup(path), r->device = device && *device ? strdup(device) : NULL;
@@ -265,28 +266,21 @@ bool uv_recorder_start(uv_recorder *r, const char *path, const char *device, uin
     atomic_store(&r->stop, false);
     atomic_store(&r->state, STARTING);
     atomic_fetch_add(&r->refs, 1);
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
-    int rc = pthread_create(&thread, &attr, work, r);
-    pthread_attr_destroy(&attr);
+    int rc = uv_thread(work, r);
     if (rc) {
         free(r->path), free(r->device);
         atomic_store(&r->state, IDLE);
         atomic_fetch_sub(&r->refs, 1);
         ok = uv_fail(err, UV_ERR_STARTUP, "spawn recorder thread: %s (os error %d)", strerror(rc), rc);
     }
-    uint64_t end = clock_gettime_nsec_np(CLOCK_MONOTONIC) + r->startup_ms * 1000000ull;
+    uint64_t end = uv_now_ns() + r->startup_ms * 1000000ull;
     while (ok && atomic_load(&r->state) == STARTING) {
-        uint64_t t = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        uint64_t t = uv_now_ns();
         if (t >= end) {
             atomic_store(&r->state, ABANDONED);
             request_stop(r);
             ok = uv_fail(err, UV_ERR_STARTUP, "recorder readiness timed out after %u ms", r->startup_ms);
-        } else {
-            struct timespec wait = {.tv_sec = (time_t)((end - t) / 1000000000), .tv_nsec = (long)((end - t) % 1000000000)};
-            pthread_cond_timedwait_relative_np(&r->changed, &r->lock, &wait);
-        }
+        } else uv_cond_wait(&r->changed, &r->lock, end - t);
     }
     /* ENDED with an error before anyone saw it running is a failed start; after that it waits for uv_recorder_stop. */
     if (ok && atomic_load(&r->state) == ENDED && !r->ok) {
