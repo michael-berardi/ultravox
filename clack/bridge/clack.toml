@@ -1,6 +1,6 @@
 [package]
 name = "ultravox_macos_bridge"
-version = "0.15.0"
+version = "0.15.1"
 description = "The macOS side of UltraVox (hotkeys, paste, caret, indicator, permissions, meeting capture, speech), through the C interface of its Swift library."
 
 [dependencies]

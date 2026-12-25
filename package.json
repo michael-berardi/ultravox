@@ -1,7 +1,7 @@
 {
   "name": "ultravox",
   "private": true,
-  "version": "0.15.0",
+  "version": "0.15.1",
   "description": "Private, on-device transcription for macOS with meeting capture, media import, and customizable themes",
   "scripts": {
     "desktop:qa:headless": "pnpm --filter ultravox-desktop qa:headless",

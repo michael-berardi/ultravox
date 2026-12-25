@@ -2,7 +2,7 @@
 
 UltraVox turns speech into text on your own computer. Dictate into other apps, or transcribe a recording, without uploading your voice.
 
-[Website](https://paretocybernetics.com/projects/ultravox/) · [Download](https://github.com/michael-berardi/ultravox/releases/tag/v0.15.0) · [Guide](docs/guide.md) · [Changelog](CHANGELOG.md)
+[Website](https://paretocybernetics.com/projects/ultravox/) · [Download](https://github.com/michael-berardi/ultravox/releases/tag/v0.15.1) · [Guide](docs/guide.md) · [Changelog](CHANGELOG.md)
 
 <p align="center">
   <img src="docs/recorder.png" alt="The UltraVox recording panel" width="360">
@@ -12,7 +12,7 @@ Use it for the things you would not send to someone else's server: a private mes
 
 ## Install
 
-Download the file for your computer from [UltraVox 0.15.0](https://github.com/michael-berardi/ultravox/releases/tag/v0.15.0):
+Download the file for your computer from [UltraVox 0.15.1](https://github.com/michael-berardi/ultravox/releases/tag/v0.15.1):
 
 - **Mac** (macOS 14 or newer, Apple silicon): `UltraVox-macos-arm64.pkg`. Open it. It is signed and checked by Apple.
 - **Windows** (10 or 11, 64-bit Intel or AMD): `UltraVox-windows-x86_64-setup.exe`. Open it. It is not signed yet, so Windows may warn you: choose **More info**, then **Run anyway**.

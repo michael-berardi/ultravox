@@ -40,7 +40,7 @@ Voice Studio on macOS, part of Pro, is powered by FluidAudio PocketTTS. Create a
 
 ## Install
 
-Download the [UltraVox v0.15.0 release](https://github.com/michael-berardi/ultravox/releases/tag/v0.15.0) and verify it against the SHA-256 file next to it.
+Download the [UltraVox v0.15.1 release](https://github.com/michael-berardi/ultravox/releases/tag/v0.15.1) and verify it against the SHA-256 file next to it.
 
 Since 0.13.8 UltraVox uses the bundle identifier `com.paretocybernetics.ultravox`. Versions before 0.13.8 cannot install it through their built-in updater, so download it once by hand. On first launch it moves your settings, history, models and recordings forward, and macOS asks for each permission again.
 

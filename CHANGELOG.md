@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.15.1 (2026-12-25)
+
+- Security: the packages that build UltraVox's window are updated (Vite, PostCSS, Nano ID, Browserslist, semver and source-map-js). GitHub listed 15 known faults in the old ones. They concern building UltraVox from its source: none of that code is in the app, and the window made with the new packages is the same byte for byte.
+- Windows: an update that goes wrong brings the old version back in more cases: when the computer stops in the middle of it, and when something, such as a virus scanner, takes a new file away.
+
 ## 0.15.0 (2026-12-25)
 
 - UltraVox for Windows and Linux is back, without Rust: the same app as on the Mac, on Bezel's window for each system. Windows 10 and 11, and Linux from Ubuntu 22.04, on 64-bit Intel and AMD processors.

@@ -98,7 +98,7 @@ assert_contains "$BUILD_PKG" 'UltraVox Pro.app'
 assert_contains "$ROOT_DIR/clack/app/src/legacy_migration.clack" 'const IDENTIFIER_PREFIX: &str = "com.paretocybernetics.";'
 assert_not_contains "$ROOT_DIR/README.md" '/releases/latest'
 # Download links name the exact release tag, never legacy latest.
-assert_contains "$ROOT_DIR/README.md" '/releases/tag/v0.15.0'
+assert_contains "$ROOT_DIR/README.md" '/releases/tag/v0.15.1'
 # README Privacy is a short summary (<= 6 non-empty lines) linking PRIVACY.md,
 # which carries the detail; docs/updates.md no longer claims a long README section.
 privacy_lines="$(awk '/^## Privacy$/{f=1;next} /^## /{f=0} f && NF' "$ROOT_DIR/README.md" | wc -l | tr -d ' ')"
@@ -120,7 +120,7 @@ assert_not_contains "$ROOT_DIR/docs/updates.md" 'intentionally keeps a longer'
 # Update contract v1 (docs/updates.md): daily anonymous opt-out check, opt-in install.
 assert_contains "$ROOT_DIR/docs/updates.md" '<!-- update-contract: v1 -->'
 assert_contains "$ROOT_DIR/README.md" '(docs/updates.md)'
-assert_contains "$ROOT_DIR/CHANGELOG.md" '## 0.15.0'
+assert_contains "$ROOT_DIR/CHANGELOG.md" '## 0.15.1'
 assert_contains "$ROOT_DIR/clack/app/src/update.clack" 'const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;'
 assert_contains "$ROOT_DIR/clack/app/src/update.clack" 'const CHECK_TIMEOUT: Duration = Duration::from_secs(4);'
 assert_contains "$ROOT_DIR/clack/app/src/update.clack" 'const CHECK_USER_AGENT: &str = "ultravox-update-check";'

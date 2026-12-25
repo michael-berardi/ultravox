@@ -112,7 +112,8 @@ def main():
     args = p.parse_args()
 
     out = VENDOR / args.target
-    if not args.force and (out / "lib" / "libssl.a").is_file() and (out / "lib" / "libcrypto.a").is_file():
+    made = out / "VERSION"  # an older OpenSSL is not taken for this one
+    if not args.force and made.is_file() and made.read_text() == VERSION and all((out / "lib" / f).is_file() for f in ("libssl.a", "libcrypto.a")):
         print(f"Already built: {out}")
         return
 
@@ -125,7 +126,8 @@ def main():
     staging.mkdir(parents=True)
     try:
         with tarfile.open(tarball, "r:gz") as tf:
-            tf.extractall(staging, filter="data")
+            # Python 3.11.0, which Ubuntu 22.04 has, does not know the filter. The archive is the one with SHA256.
+            tf.extractall(staging, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
         src = staging / f"openssl-{VERSION}"
         prefix = staging / "install"
 
@@ -164,6 +166,7 @@ def main():
         shutil.copy2(prefix / "lib" / "libssl.a", out / "lib" / "libssl.a")
         shutil.copy2(prefix / "lib" / "libcrypto.a", out / "lib" / "libcrypto.a")
         shutil.copy2(src / "LICENSE.txt", out / "LICENSE.txt")
+        made.write_text(VERSION)
         print(f"Built OpenSSL {VERSION} for {args.target} -> {out}")
     finally:
         shutil.rmtree(staging, ignore_errors=True)
