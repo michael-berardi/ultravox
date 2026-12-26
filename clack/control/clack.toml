@@ -1,6 +1,6 @@
 [package]
 name = "ultravox-control"
-version = "0.15.1"
+version = "0.15.2"
 description = "UltraVox's command line."
 entry = "src/main.clack"
 

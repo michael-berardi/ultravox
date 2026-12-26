@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.15.2 (2026-12-26)
+
+- Built with Clack 0.10.0 and Bezel 0.7.1.
+
 ## 0.15.1 (2026-12-25)
 
 - Security: the packages that build UltraVox's window are updated (Vite, PostCSS, Nano ID, Browserslist, semver and source-map-js). GitHub listed 15 known faults in the old ones. They concern building UltraVox from its source: none of that code is in the app, and the window made with the new packages is the same byte for byte.

@@ -20,7 +20,7 @@ Press a shortcut. Speak. Your words appear in the Mac app you’re using, withou
 
 ## Install
 
-Download the file for your computer from [UltraVox 0.15.1](https://github.com/michael-berardi/ultravox/releases/tag/v0.15.1):
+Download the file for your computer from [UltraVox 0.15.2](https://github.com/michael-berardi/ultravox/releases/tag/v0.15.2):
 
 - **Mac** (macOS 14 or newer, Apple silicon): `UltraVox-macos-arm64.pkg`. Signed and notarized by Apple.
 - **Windows** (10 or 11, x86-64): `UltraVox-windows-x86_64-setup.exe`. It is not signed yet: if Windows warns you, choose **More info**, then **Run anyway**.
