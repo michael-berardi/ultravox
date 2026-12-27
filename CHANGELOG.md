@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.15.3 (2026-12-26)
+
+- Built with Clack 0.10.2 and Bezel 0.7.3.
+
 ## 0.15.2 (2026-12-26)
 
 - Built with Clack 0.10.0 and Bezel 0.7.1.
