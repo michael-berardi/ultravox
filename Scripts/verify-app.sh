@@ -29,9 +29,9 @@ for retired_path in \
     exit 1
   fi
 done
-# What a Rust program, its crates or Tauri leave in a binary. The page's address stays tauri://localhost, because its saved data hangs on it.
+# What a Rust program, its crates or Tauri leave in a binary.
 while IFS= read -r program; do
-  if LC_ALL=C grep -aEq 'rust_begin_unwind|rust_eh_personality|/rustc/[0-9a-f]{40}/|\.cargo/registry/|__TAURI|@tauri-apps' "$program"; then
+  if LC_ALL=C grep -aEq 'rust_begin_unwind|rust_eh_personality|/rustc/[0-9a-f]{40}/|\.cargo/registry/|__TAURI|@tauri-apps|tauri://localhost' "$program"; then
     echo "Rust or Tauri is in the app: ${program#"$APP_PATH"/}" >&2
     exit 1
   fi

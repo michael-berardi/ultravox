@@ -8,6 +8,7 @@ mod dispatch;
 mod events;
 mod legacy_migration;
 mod retention;
+mod speech_worker;
 mod state;
 mod states;
 mod update;
@@ -66,6 +67,7 @@ fn request_shutdown(app: &AppHandle) {
     tokio::spawn(async move {
         let state = app.state::<AppState>();
         crate::pro_api::meeting::discard_active_meeting(state.inner()).await;
+        speech_worker::unload();
         voice_ipc::cleanup_socket();
         app.exit(0);
     });
@@ -378,15 +380,22 @@ fn skips_instance_lock(args: &[String]) -> bool {
 }
 
 /// Bezel asks this before it reads the command line: -1 goes on to the window, anything else ends the program with that code.
-#[cfg(not(target_os = "macos"))]
-pub fn early() -> i64 { -1 }
-#[cfg(target_os = "macos")]
 pub fn early() -> i64 {
     let args: Vec<String> = std::env::args().collect();
-    if skips_instance_lock(&args) || desktop::identifier() == "" || acquire_instance_lock() {
-        return -1;
+    if speech_worker::is_worker_invocation(&args) {
+        return speech_worker::run_worker(&args);
     }
-    0
+    #[cfg(target_os = "macos")]
+    {
+        if skips_instance_lock(&args) || desktop::identifier() == "" || acquire_instance_lock() {
+            return -1;
+        }
+        return 0;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        -1
+    }
 }
 
 /// The setup; Bezel has the window and the main loop. 0, or 1 to stop the launch.
@@ -403,7 +412,7 @@ pub fn run() -> i64 {
             }
             #[cfg(not(target_os = "macos"))]
             if let Ok(folder) = app.handle().path().resource_dir() {
-                ultravox_core::phonon::set_library_dir(&folder.join("phonon2"));
+                speech_worker::set_library_dir(&folder.join("phonon2"));
             }
             let state = AppState::new(app.handle().clone())
                 .map_err(|e| format!("failed to initialize app state: {e}"))?;
@@ -412,8 +421,8 @@ pub fn run() -> i64 {
             if test {
                 return Ok(());
             }
-            // Preload an installed model only; startup never downloads one.
-            app.state::<AppState>().warm_transcription_model(false);
+            // Keep idle startup memory low: Phonon-2 loads on demand when recording/transcribing
+            // begins (~0.6s in parallel with speech) and unloads automatically after idle.
             pro_api::retex::start_retex_auto_refresh(app.handle().clone());
             pro_api::start_entitlement_refresh(app.handle().clone());
             voice_ipc::start(app.handle().clone());
@@ -428,8 +437,11 @@ pub fn run() -> i64 {
             setup_tray(app.handle())
         })
         .run(|_app, event| {
-            if event == desktop::RunEvent::Exit && !desktop::headless() {
-                voice_ipc::cleanup_socket();
+            if event == desktop::RunEvent::Exit {
+                speech_worker::unload();
+                if !desktop::headless() {
+                    voice_ipc::cleanup_socket();
+                }
             }
         })
 }

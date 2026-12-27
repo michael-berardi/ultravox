@@ -236,7 +236,15 @@ export function MainWindow({
           });
           void refreshRecordings();
         }),
-        onRecordingDeleted(() => void refreshRecordings()),
+        onRecordingDeleted(({ id }) => {
+          setProcessingRows((current) => {
+            if (!(id in current)) return current;
+            const next = { ...current };
+            delete next[id];
+            return next;
+          });
+          void refreshRecordings();
+        }),
         onRecordingStarted(() => setRecording(true)),
         onRecordingStopped(() => setRecording(false)),
         onMeetingStateChanged((active) => {
@@ -597,6 +605,7 @@ export function MainWindow({
     try {
       await deleteAllRecordings();
       setRecordings([]);
+      setProcessingRows({});
       setSearch("");
       setConfirmingDeleteAll(false);
     } catch (deleteError) {

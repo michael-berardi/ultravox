@@ -6,6 +6,11 @@
 #endif
 #include "uv_internal.h"
 #include <math.h>
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#elif defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 enum { LAYERS = 24, D_MODEL = 1024, FF_DIM = 4096, HEADS = 8, KERNEL = 9, SUB_CHANNELS = 256, PROJ = 640, DURATIONS = 5, BLANK = 8192, MAX_SYMBOLS = 10, MATRICES = 11, VECTORS = 17 };
 #define MODEL_BYTES 177438361ll
@@ -446,6 +451,11 @@ static void destroy(Engine *e) {
     uv_mel_free(e->mel);
     free(e->weights), free(e->bias), free(e->pieces), free(e->config);
     free(e);
+#ifdef __APPLE__
+    malloc_zone_pressure_relief(NULL, 0);
+#elif defined(__GLIBC__)
+    malloc_trim(0);
+#endif
 }
 
 static bool load_vocabulary(Engine *e, uv_error *err) {

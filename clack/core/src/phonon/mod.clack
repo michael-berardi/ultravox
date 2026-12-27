@@ -63,6 +63,11 @@ pub fn prepare(models_dir: &Path) -> Result<(), PhononError> {
     uvnative::speech_prepare(&models_dir.to_string_lossy()).map_err(|e| native_error(e))
 }
 
+/// Release the resident Phonon-2 model weights when idle so memory returns to the OS.
+pub fn unload() {
+    uvnative::speech_unload();
+}
+
 /// Why `transcribe_file` returned no text for `wav`, in plain words, for error messages.
 pub fn explain_empty(wav: &Path) -> String {
     uvnative::explain_empty(&wav.to_string_lossy())

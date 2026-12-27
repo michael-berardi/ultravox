@@ -433,11 +433,16 @@ pub fn get_app_info() -> AppInfo {
 pub async fn get_app_status(state: State<'_, AppState>) -> Result<AppStatus, String> {
     let recording = state.session.lock().await.is_some();
     let meeting = state.meeting_session.lock().await.is_some();
+    let transcribing = state.active_transcription.lock().await.is_some();
     Ok(AppStatus {
         status: "ready".to_string(),
         recording,
         meeting,
-        transcription: "idle".to_string(),
+        transcription: if transcribing {
+            "transcribing".to_string()
+        } else {
+            "idle".to_string()
+        },
     })
 }
 
@@ -641,7 +646,8 @@ pub fn transcribe_file(state: State<AppState>, path: String) -> TranscriptionRes
     let Ok(models_dir) = state.models_dir() else {
         return failed();
     };
-    match ultravox_core::phonon::transcribe_file(&models_dir, input.path(), None) {
+    let _phonon_lease = state.begin_phonon_use();
+    match crate::speech_worker::transcribe_file(&models_dir, input.path(), None) {
         Ok(text) if !text.trim().is_empty() => TranscriptionResult {
             text,
             success: true,
@@ -827,8 +833,10 @@ pub async fn prepare_model(state: State<'_, AppState>, model_id: String) -> Resu
         let installed = ultravox_core::phonon::install(models_dir.clone()).await;
         installed.map_err(|e| e.to_string())?;
         // Phonon-2 is in: load it, and only once it runs drop the English models it replaces.
+        let _phonon_lease = state.begin_phonon_use();
         tokio::task::spawn_blocking(move || {
-            match ultravox_core::phonon::prepare(&models_dir) {
+            let _lease = _phonon_lease;
+            match crate::speech_worker::prepare(&models_dir) {
                 Ok(()) => {
                     for path in ultravox_core::phonon::cleanup_superseded(
                         &models_dir,

@@ -119,7 +119,7 @@ class Settings(unittest.TestCase):
         self.assertEqual(self.bezel["bundle"]["identifier"], "com.paretocybernetics.ultravox")
         self.assertEqual(self.bezel["bundle"]["executable"], "ultravox")
         self.assertEqual(self.bezel["app"]["name"], "UltraVox")
-        self.assertEqual(self.bezel["app"]["origin"], "tauri://localhost")
+        self.assertEqual(self.bezel["app"]["origin"], "bezel://ultravox")
 
     def test_every_file_is_there(self):
         bundle = self.bezel["bundle"]

@@ -1,0 +1,535 @@
+//! Out-of-process Phonon-2 speech worker.
+//!
+//! Loading Phonon-2 allocates ~1 GB in the process heap; on macOS (xzone malloc),
+//! freeing those weights in-process still leaves ~485 MB of empty dirty malloc
+//! slabs pinned in `phys_footprint` indefinitely. Running Phonon-2 inside a
+//! transient `--speech-worker` child process (same signed binary, launched
+//! lazily on recording/transcription and exited after idle) keeps the main
+//! UltraVox app at ~35 MB at all times and returns 100% of model memory to the
+//! OS the moment the idle timer fires.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use ultravox_core::phonon::PhononError;
+
+const WORKER_FLAG: &str = "--speech-worker";
+const LIB_DIR_FLAG: &str = "--lib-dir";
+
+static LIBRARY_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+static WORKER: OnceLock<Mutex<Option<Arc<WorkerClient>>>> = OnceLock::new();
+
+pub fn is_worker_invocation(args: &[String]) -> bool {
+    args.iter().skip(1).any(|a| a == WORKER_FLAG)
+}
+
+pub fn set_library_dir(dir: &Path) {
+    ultravox_core::phonon::set_library_dir(dir);
+    let slot = LIBRARY_DIR.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(dir.to_path_buf());
+    }
+}
+
+fn configured_library_dir() -> Option<PathBuf> {
+    LIBRARY_DIR
+        .get()
+        .and_then(|slot| slot.lock().ok().and_then(|g| g.clone()))
+}
+
+fn use_in_process() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    matches!(
+        std::env::var("ULTRAVOX_IN_PROCESS_PHONON").ok().as_deref(),
+        Some("1") | Some("true")
+    )
+}
+
+fn encode_error(error: &PhononError) -> (&'static str, String) {
+    match error {
+        PhononError::Unsupported(msg) => ("unsupported", msg.clone()),
+        PhononError::Model(msg) => ("model", msg.clone()),
+        PhononError::Native(msg) => ("native", msg.clone()),
+        PhononError::Audio(msg) => ("audio", msg.clone()),
+        PhononError::Download(msg) => ("download", msg.clone()),
+        PhononError::Cancelled => ("cancelled", "transcription cancelled".to_string()),
+    }
+}
+
+fn decode_error(kind: &str, message: String) -> PhononError {
+    match kind {
+        "unsupported" => PhononError::Unsupported(message),
+        "model" => PhononError::Model(message),
+        "native" => PhononError::Native(message),
+        "audio" => PhononError::Audio(message),
+        "download" => PhononError::Download(message),
+        "cancelled" => PhononError::Cancelled,
+        _ => PhononError::Native(message),
+    }
+}
+
+enum WorkerJob {
+    Prepare {
+        id: u64,
+        models_dir: PathBuf,
+    },
+    Transcribe {
+        id: u64,
+        models_dir: PathBuf,
+        audio_path: PathBuf,
+        recording_id: Option<String>,
+    },
+}
+
+fn write_response_line(stdout: &mut std::io::Stdout, value: &serde_json::Value) {
+    if let Ok(mut line) = serde_json::to_string(value) {
+        line.push('\n');
+        let _ = stdout.write_all(line.as_bytes());
+        let _ = stdout.flush();
+    }
+}
+
+/// Entry point for `ultravox --speech-worker` (invoked from `lib::early()` before Bezel starts).
+pub fn run_worker(args: &[String]) -> i64 {
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == LIB_DIR_FLAG {
+            if let Some(dir) = iter.next() {
+                ultravox_core::phonon::set_library_dir(Path::new(dir));
+            }
+        }
+    }
+
+    let (tx, rx) = mpsc::channel::<WorkerJob>();
+    let compute = std::thread::Builder::new()
+        .name("ultravox-speech-compute".to_string())
+        .spawn(move || {
+            let mut stdout = std::io::stdout();
+            while let Ok(job) = rx.recv() {
+                match job {
+                    WorkerJob::Prepare { id, models_dir } => {
+                        let resp = match ultravox_core::phonon::prepare(&models_dir) {
+                            Ok(()) => serde_json::json!({ "id": id, "ok": true }),
+                            Err(err) => {
+                                let (kind, message) = encode_error(&err);
+                                serde_json::json!({
+                                    "id": id,
+                                    "ok": false,
+                                    "kind": kind,
+                                    "message": message,
+                                })
+                            }
+                        };
+                        write_response_line(&mut stdout, &resp);
+                    }
+                    WorkerJob::Transcribe {
+                        id,
+                        models_dir,
+                        audio_path,
+                        recording_id,
+                    } => {
+                        let resp = match ultravox_core::phonon::transcribe_file(
+                            &models_dir,
+                            &audio_path,
+                            recording_id.as_deref(),
+                        ) {
+                            Ok(text) => serde_json::json!({
+                                "id": id,
+                                "ok": true,
+                                "text": text,
+                            }),
+                            Err(err) => {
+                                let (kind, message) = encode_error(&err);
+                                serde_json::json!({
+                                    "id": id,
+                                    "ok": false,
+                                    "kind": kind,
+                                    "message": message,
+                                })
+                            }
+                        };
+                        write_response_line(&mut stdout, &resp);
+                    }
+                }
+            }
+        });
+
+    let stdin = std::io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => std::process::exit(0),
+            Ok(_) => {}
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let op = msg.get("op").and_then(|v| v.as_str()).unwrap_or("");
+        match op {
+            "quit" => break,
+            "cancel" => {
+                if let Some(recording_id) = msg.get("recording_id").and_then(|v| v.as_str()) {
+                    ultravox_core::phonon::cancel(recording_id);
+                }
+            }
+            "prepare" => {
+                let id = msg.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                if let Some(models_dir) = msg.get("models_dir").and_then(|v| v.as_str()) {
+                    let _ = tx.send(WorkerJob::Prepare {
+                        id,
+                        models_dir: PathBuf::from(models_dir),
+                    });
+                }
+            }
+            "transcribe" => {
+                let id = msg.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let models_dir = msg.get("models_dir").and_then(|v| v.as_str());
+                let audio_path = msg.get("audio_path").and_then(|v| v.as_str());
+                let recording_id = msg
+                    .get("recording_id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                if let (Some(models_dir), Some(audio_path)) = (models_dir, audio_path) {
+                    let _ = tx.send(WorkerJob::Transcribe {
+                        id,
+                        models_dir: PathBuf::from(models_dir),
+                        audio_path: PathBuf::from(audio_path),
+                        recording_id,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    drop(tx);
+    if let Ok(handle) = compute {
+        let _ = handle.join();
+    }
+    0
+}
+
+struct WorkerResponse {
+    ok: bool,
+    text: Option<String>,
+    kind: String,
+    message: String,
+}
+
+struct WorkerClient {
+    stdin: Mutex<Option<ChildStdin>>,
+    child: Mutex<Option<Child>>,
+    pending: Arc<Mutex<HashMap<u64, mpsc::Sender<WorkerResponse>>>>,
+    alive: Arc<AtomicBool>,
+    next_id: AtomicU64,
+}
+
+impl WorkerClient {
+    fn spawn() -> Result<Arc<Self>, PhononError> {
+        let exe = std::env::current_exe()
+            .map_err(|e| PhononError::Native(format!("resolve speech worker binary: {e}")))?;
+        let mut cmd = Command::new(exe);
+        cmd.arg(WORKER_FLAG);
+        if let Some(dir) = configured_library_dir() {
+            cmd.arg(LIB_DIR_FLAG).arg(dir);
+        }
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| PhononError::Native(format!("spawn speech worker: {e}")))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| PhononError::Native("speech worker stdin unavailable".to_string()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| PhononError::Native("speech worker stdout unavailable".to_string()))?;
+
+        let pending: Arc<Mutex<HashMap<u64, mpsc::Sender<WorkerResponse>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let alive = Arc::new(AtomicBool::new(true));
+
+        let reader_pending = Arc::clone(&pending);
+        let reader_alive = Arc::clone(&alive);
+        let _ = std::thread::Builder::new()
+            .name("ultravox-speech-reader".to_string())
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                        continue;
+                    };
+                    let Some(id) = val.get("id").and_then(|v| v.as_u64()) else {
+                        continue;
+                    };
+                    let resp = WorkerResponse {
+                        ok: val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false),
+                        text: val
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string()),
+                        kind: val
+                            .get("kind")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("native")
+                            .to_string(),
+                        message: val
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("speech worker returned an error")
+                            .to_string(),
+                    };
+                    if let Ok(mut map) = reader_pending.lock() {
+                        if let Some(tx) = map.remove(&id) {
+                            let _ = tx.send(resp);
+                        }
+                    }
+                }
+                reader_alive.store(false, Ordering::SeqCst);
+                if let Ok(mut map) = reader_pending.lock() {
+                    map.clear();
+                }
+            });
+
+        Ok(Arc::new(Self {
+            stdin: Mutex::new(Some(stdin)),
+            child: Mutex::new(Some(child)),
+            pending,
+            alive,
+            next_id: AtomicU64::new(1),
+        }))
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+
+    fn write_json(&self, payload: &serde_json::Value) -> Result<(), PhononError> {
+        let mut line = serde_json::to_string(payload)
+            .map_err(|e| PhononError::Native(format!("encode worker message: {e}")))?;
+        line.push('\n');
+        let mut guard = self
+            .stdin
+            .lock()
+            .map_err(|_| PhononError::Native("speech worker stdin lock poisoned".to_string()))?;
+        let Some(stdin) = guard.as_mut() else {
+            return Err(PhononError::Native("speech worker is shut down".to_string()));
+        };
+        stdin
+            .write_all(line.as_bytes())
+            .and_then(|_| stdin.flush())
+            .map_err(|e| {
+                self.alive.store(false, Ordering::SeqCst);
+                PhononError::Native(format!("write to speech worker failed: {e}"))
+            })
+    }
+
+    fn request(&self, mut payload: serde_json::Value) -> Result<WorkerResponse, PhononError> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("id".to_string(), serde_json::json!(id));
+        }
+        let (tx, rx) = mpsc::channel::<WorkerResponse>();
+        {
+            let mut map = self.pending.lock().map_err(|_| {
+                PhononError::Native("speech worker pending lock poisoned".to_string())
+            })?;
+            map.insert(id, tx);
+        }
+        if let Err(err) = self.write_json(&payload) {
+            if let Ok(mut map) = self.pending.lock() {
+                map.remove(&id);
+            }
+            return Err(err);
+        }
+        rx.recv().map_err(|_| {
+            self.alive.store(false, Ordering::SeqCst);
+            PhononError::Native("speech worker exited before replying".to_string())
+        })
+    }
+
+    fn send_cancel(&self, recording_id: &str) {
+        let _ = self.write_json(&serde_json::json!({
+            "op": "cancel",
+            "recording_id": recording_id,
+        }));
+    }
+
+    fn shutdown(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = self.stdin.lock() {
+            if let Some(mut stdin) = guard.take() {
+                let _ = stdin.write_all(b"{\"op\":\"quit\"}\n");
+                let _ = stdin.flush();
+                drop(stdin);
+            }
+        }
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut child) = guard.take() {
+                let deadline = Instant::now() + Duration::from_millis(500);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => break,
+                        Ok(None) if Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        _ => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn worker_slot() -> &'static Mutex<Option<Arc<WorkerClient>>> {
+    WORKER.get_or_init(|| Mutex::new(None))
+}
+
+fn ensure_worker() -> Result<Arc<WorkerClient>, PhononError> {
+    let mut guard = worker_slot()
+        .lock()
+        .map_err(|_| PhononError::Native("speech worker slot lock poisoned".to_string()))?;
+    if let Some(existing) = guard.as_ref() {
+        if existing.is_alive() {
+            return Ok(Arc::clone(existing));
+        }
+    }
+    let stale = guard.take();
+    if let Some(old) = stale {
+        old.shutdown();
+    }
+    let fresh = WorkerClient::spawn()?;
+    *guard = Some(Arc::clone(&fresh));
+    Ok(fresh)
+}
+
+pub fn prepare(models_dir: &Path) -> Result<(), PhononError> {
+    if use_in_process() {
+        return ultravox_core::phonon::prepare(models_dir);
+    }
+    let client = ensure_worker()?;
+    let resp = client.request(serde_json::json!({
+        "op": "prepare",
+        "models_dir": models_dir.to_string_lossy().to_string(),
+    }))?;
+    if resp.ok {
+        Ok(())
+    } else {
+        Err(decode_error(&resp.kind, resp.message))
+    }
+}
+
+pub fn transcribe_file(
+    models_dir: &Path,
+    wav: &Path,
+    recording_id: Option<&str>,
+) -> Result<String, PhononError> {
+    if use_in_process() {
+        return ultravox_core::phonon::transcribe_file(models_dir, wav, recording_id);
+    }
+    let client = ensure_worker()?;
+    let resp = client.request(serde_json::json!({
+        "op": "transcribe",
+        "models_dir": models_dir.to_string_lossy().to_string(),
+        "audio_path": wav.to_string_lossy().to_string(),
+        "recording_id": recording_id,
+    }))?;
+    if resp.ok {
+        Ok(resp.text.unwrap_or_default())
+    } else {
+        Err(decode_error(&resp.kind, resp.message))
+    }
+}
+
+pub fn cancel(recording_id: &str) {
+    if use_in_process() {
+        ultravox_core::phonon::cancel(recording_id);
+        return;
+    }
+    let client = worker_slot()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().cloned());
+    if let Some(client) = client {
+        if client.is_alive() {
+            client.send_cancel(recording_id);
+        }
+    }
+}
+
+pub fn unload() {
+    if use_in_process() {
+        ultravox_core::phonon::unload();
+        return;
+    }
+    let existing = worker_slot().lock().ok().and_then(|mut guard| guard.take());
+    if let Some(client) = existing {
+        client.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_flag_detection() {
+        let to_vec = |items: &[&str]| -> Vec<String> { items.iter().map(|s| s.to_string()).collect() };
+        assert!(!is_worker_invocation(&to_vec(&["ultravox"])));
+        assert!(!is_worker_invocation(&to_vec(&["ultravox", "--mirror"])));
+        assert!(is_worker_invocation(&to_vec(&["ultravox", "--speech-worker"])));
+        assert!(is_worker_invocation(&to_vec(&[
+            "ultravox",
+            "--speech-worker",
+            "--lib-dir",
+            "/tmp/phonon2"
+        ])));
+    }
+
+    #[test]
+    fn error_round_trip_preserves_variants() {
+        let cases = vec![
+            PhononError::Unsupported("cpu".to_string()),
+            PhononError::Model("missing".to_string()),
+            PhononError::Native("crash".to_string()),
+            PhononError::Audio("silent".to_string()),
+            PhononError::Download("net".to_string()),
+            PhononError::Cancelled,
+        ];
+        for err in cases {
+            let (kind, msg) = encode_error(&err);
+            let decoded = decode_error(kind, msg);
+            assert_eq!(format!("{err}"), format!("{decoded}"));
+        }
+    }
+}

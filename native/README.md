@@ -41,6 +41,6 @@ Our own decoders give what macOS gives: the same length and never more than 1 st
 
 ## Tests
 
-`tests/run.sh` builds and runs them on macOS, Linux and Windows; `SANITIZE=address,undefined` or `SANITIZE=thread` makes a checking build. For Windows from another system: `SYSTEM=windows CC=x86_64-w64-mingw32-gcc RUN=wine tests/run.sh`. `WHISPER=<folder of libwhisper.a>` adds those of Whisper, and `ULTRAVOX_TEST_WHISPER_MODEL=<ggml-base.bin>` runs them with a real model. `clack test` runs those of the Clack package.
+`tests/run.sh` builds and runs them on macOS, Linux and Windows; `SANITIZE=address,undefined` or `SANITIZE=thread` makes a checking build. From a Mac, `SYSTEM=Linux tests/run.sh` uses Linack when installed, otherwise Docker. The default is `linux/amd64`; override with `LINUX_PLATFORM` or choose `LINUX_RUNNER=docker`. For Windows, `SYSTEM=windows CC=x86_64-w64-mingw32-gcc tests/run.sh` prefers PicoSoft when installed. Use `RUN=wine` for Wine or `COMPILE_ONLY=1 OUT=/path/to/output` to build without running. The recording test needs `_heapwalk`, available in PicoSoft 0.1.1 on macOS but not on Linux. `WHISPER=<folder of libwhisper.a>` adds those of Whisper, and `ULTRAVOX_TEST_WHISPER_MODEL=<ggml-base.bin>` runs them with a real model. `clack test` runs those of the Clack package.
 
 No real microphone is opened: recording is tested with a source of its own, a pretend CoreAudio, and on Linux a PulseAudio server that the test starts for itself.

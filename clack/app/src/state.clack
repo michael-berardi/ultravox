@@ -40,6 +40,7 @@ pub struct RecordingSession {
     pub recording: AudioRecording,
     pub started_at: Instant,
     pub keep_awake: KeepAwake,
+    pub phonon_lease: PhononLease,
 }
 
 #[derive(Debug, Clone)]
@@ -75,6 +76,114 @@ impl KeepAwake {
         }
     }
 }
+
+const DEFAULT_PHONON_IDLE_UNLOAD_SECS: u64 = 10;
+
+fn phonon_idle_unload_delay_ms() -> u64 {
+    std::env::var("ULTRAVOX_MODEL_IDLE_UNLOAD_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_PHONON_IDLE_UNLOAD_SECS)
+        .saturating_mul(1000)
+}
+
+#[derive(Debug)]
+struct PhononIdleState {
+    active_ops: std::sync::atomic::AtomicUsize,
+    idle_gen: std::sync::atomic::AtomicU64,
+    unload_count: std::sync::atomic::AtomicUsize,
+    delay_ms: u64,
+    invoke_native_unload: bool,
+}
+
+impl PhononIdleState {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            active_ops: std::sync::atomic::AtomicUsize::new(0),
+            idle_gen: std::sync::atomic::AtomicU64::new(0),
+            unload_count: std::sync::atomic::AtomicUsize::new(0),
+            delay_ms: phonon_idle_unload_delay_ms(),
+            invoke_native_unload: true,
+        })
+    }
+
+    #[cfg(test)]
+    fn for_test(delay_ms: u64) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            active_ops: std::sync::atomic::AtomicUsize::new(0),
+            idle_gen: std::sync::atomic::AtomicU64::new(0),
+            unload_count: std::sync::atomic::AtomicUsize::new(0),
+            delay_ms,
+            invoke_native_unload: false,
+        })
+    }
+
+    fn acquire(self: &std::sync::Arc<Self>) -> PhononLease {
+        self.active_ops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.idle_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        PhononLease(std::sync::Arc::new(PhononLeaseInner {
+            state: std::sync::Arc::clone(self),
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct PhononLeaseInner {
+    state: std::sync::Arc<PhononIdleState>,
+}
+
+impl Drop for PhononLeaseInner {
+    fn drop(&mut self) {
+        let prev = self
+            .state
+            .active_ops
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        if prev != 1 {
+            return;
+        }
+        let gen = self
+            .state
+            .idle_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let state = std::sync::Arc::clone(&self.state);
+        let _ = std::thread::Builder::new()
+            .name("ultravox-phonon-idle".to_string())
+            .spawn(move || {
+                let deadline = Instant::now() + Duration::from_millis(state.delay_ms);
+                loop {
+                    if state.idle_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                        return;
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let rem = deadline.saturating_duration_since(now);
+                    std::thread::sleep(rem.min(Duration::from_secs(1)));
+                }
+                if state.idle_gen.load(std::sync::atomic::Ordering::SeqCst) == gen
+                    && state.active_ops.load(std::sync::atomic::Ordering::SeqCst) == 0
+                {
+                    state
+                        .unload_count
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if state.invoke_native_unload {
+                        crate::speech_worker::unload();
+                        eprintln!("Phonon-2 unloaded after idle timeout");
+                    }
+                }
+            });
+    }
+}
+
+/// Keeps Phonon-2 resident while a recording, warmup, or transcription is in
+/// progress, then schedules an automatic idle unload once the last lease drops.
+#[derive(Debug, Clone)]
+pub struct PhononLease(
+    #[allow(dead_code)]
+    std::sync::Arc<PhononLeaseInner>,
+);
 
 /// Handle for an in-flight transcription task so cancellation can target a
 /// specific recording without disturbing other work.
@@ -171,6 +280,7 @@ pub struct AppState {
     pub audio: AsyncMutex<CpalAudioBackend>,
     /// Cancellation handle for the currently running Retex refresh, if any.
     pub retex_scan_cancel: Mutex<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+    phonon_idle: std::sync::Arc<PhononIdleState>,
 }
 
 fn recording_id_for(recording: &AudioRecording) -> Uuid {
@@ -352,7 +462,16 @@ impl AppState {
             eprintln!("Could not remove obsolete local state file: {error}");
         }
         let config = ConfigManager::new(&app_dir).map_err(|e| e.to_string())?;
-        let history = RecordingHistory::new(app_dir.clone()).map_err(|e| e.to_string())?;
+        let mut history = RecordingHistory::new(app_dir.clone()).map_err(|e| e.to_string())?;
+        match history.recover_interrupted() {
+            Ok(0) => {}
+            Ok(count) => {
+                eprintln!("recovered {count} interrupted transcription(s) from a previous session");
+            }
+            Err(error) => {
+                eprintln!("could not recover interrupted transcriptions: {error}");
+            }
+        }
         let models_dir = config
             .get()
             .models_directory
@@ -373,7 +492,12 @@ impl AppState {
             meeting_detection: AsyncMutex::new(MeetingDetectionState::default()),
             audio: AsyncMutex::new(CpalAudioBackend::new()),
             retex_scan_cancel: Mutex::new(None),
+            phonon_idle: PhononIdleState::new(),
         })
+    }
+
+    pub fn begin_phonon_use(&self) -> PhononLease {
+        self.phonon_idle.acquire()
     }
 
     /// Path to the configured directory for cached model files.
@@ -881,17 +1005,22 @@ impl AppState {
             }
         };
 
+        let phonon_lease = self.begin_phonon_use();
         let mut session = self.session.lock().await;
         *session = Some(RecordingSession {
             id,
             recording: recording.clone(),
             started_at: Instant::now(),
             keep_awake,
+            phonon_lease,
         });
         drop(session);
         self.clear_pending_meeting_detection().await;
         crate::close_meeting_reminder(&self.app);
         self.emit_recording_started(&recording)?;
+        // Warm Phonon-2 in parallel while the user speaks (~0.6s) so transcription
+        // starts immediately on stop without pinning 1 GB in RAM while idle.
+        self.warm_transcription_model(false);
         Ok(id.to_string())
     }
 
@@ -959,8 +1088,12 @@ impl AppState {
         {
             let mut history = self.history.lock().map_err(|e| e.to_string())?;
             history.insert(&row).map_err(|e| e.to_string())?;
-            self.emit_recording_added(&row)?;
-            self.emit_recording_stopped(&recording)?;
+        }
+        if let Err(error) = self.emit_recording_added(&row) {
+            eprintln!("failed to emit recording-added for {}: {error}", session.id);
+        }
+        if let Err(error) = self.emit_recording_stopped(&recording) {
+            eprintln!("failed to emit recording-stopped for {}: {error}", session.id);
         }
 
         let app = self.app.clone();
@@ -984,20 +1117,16 @@ impl AppState {
         tokio::spawn(async move {
             let result = transcription_task.await;
             let state = app.state::<AppState>();
-            let mut active = state.active_transcription.lock().await;
-            if active
-                .as_ref()
-                .is_some_and(|a| a.recording_id == recording_id)
             {
-                active.take();
-            }
-            if let Err(error) = result {
-                // Aborted tasks are expected on cancellation; avoid logging them
-                // as unexpected failures.
-                if error != "task was cancelled" {
-                    eprintln!("transcription task failed: {error}");
+                let mut active = state.active_transcription.lock().await;
+                if active
+                    .as_ref()
+                    .is_some_and(|a| a.recording_id == recording_id)
+                {
+                    active.take();
                 }
             }
+            state.finish_transcription_watcher(recording_id, "transcription", result);
         });
 
         Ok(recording)
@@ -1059,7 +1188,9 @@ impl AppState {
             }
             history.insert(&row).map_err(|e| e.to_string())?;
         }
-        self.emit_recording_added(&row)?;
+        if let Err(error) = self.emit_recording_added(&row) {
+            eprintln!("failed to emit recording-added for {id}: {error}");
+        }
 
         let app = self.app.clone();
         let recording_for_task = recording.clone();
@@ -1080,15 +1211,13 @@ impl AppState {
         tokio::spawn(async move {
             let result = transcription_task.await;
             let state = app.state::<AppState>();
-            let mut active = state.active_transcription.lock().await;
-            if active.as_ref().is_some_and(|task| task.recording_id == id) {
-                active.take();
-            }
-            if let Err(error) = result {
-                if error != "task was cancelled" {
-                    eprintln!("managed audio transcription task failed: {error}");
+            {
+                let mut active = state.active_transcription.lock().await;
+                if active.as_ref().is_some_and(|task| task.recording_id == id) {
+                    active.take();
                 }
             }
+            state.finish_transcription_watcher(id, "managed audio transcription", result);
         });
 
         Ok(id.to_string())
@@ -1174,7 +1303,7 @@ impl AppState {
             if let Some(task) = active.as_ref() {
                 if task.recording_id == id {
                     task.abort_handle.abort();
-                    ultravox_core::phonon::cancel(&id.to_string());
+                    crate::speech_worker::cancel(&id.to_string());
                     cancelled = true;
                 } else {
                     return Err("another transcription is active".to_string());
@@ -1247,7 +1376,9 @@ impl AppState {
                 .get(id)
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| "recording not found after retry".to_string())?;
-            self.emit_recording_added(&pending)?;
+            if let Err(error) = self.emit_recording_added(&pending) {
+                eprintln!("failed to emit recording-added for retry {id}: {error}");
+            }
             recording
         };
 
@@ -1270,15 +1401,13 @@ impl AppState {
         tokio::spawn(async move {
             let result = transcription_task.await;
             let state = app.state::<AppState>();
-            let mut active = state.active_transcription.lock().await;
-            if active.as_ref().is_some_and(|task| task.recording_id == id) {
-                active.take();
-            }
-            if let Err(error) = result {
-                if error != "task was cancelled" {
-                    eprintln!("retry transcription task failed: {error}");
+            {
+                let mut active = state.active_transcription.lock().await;
+                if active.as_ref().is_some_and(|task| task.recording_id == id) {
+                    active.take();
                 }
             }
+            state.finish_transcription_watcher(id, "retry transcription", result);
         });
 
         Ok(id.to_string())
@@ -1306,7 +1435,9 @@ impl AppState {
                 return;
             }
         };
+        let phonon_lease = self.begin_phonon_use();
         tokio::spawn(async move {
+            let _phonon_lease = phonon_lease;
             let started = Instant::now();
             if allow_download && english && !ultravox_core::phonon::is_installed(&models_dir) {
                 if let Err(error) = ultravox_core::phonon::install(models_dir.clone()).await {
@@ -1319,7 +1450,7 @@ impl AppState {
             if english && ultravox_core::phonon::is_installed(&models_dir) {
                 let models_dir = models_dir.clone();
                 let loaded = tokio::task::spawn_blocking(move || {
-                    ultravox_core::phonon::prepare(&models_dir).map_err(|error| error.to_string())
+                    crate::speech_worker::prepare(&models_dir).map_err(|error| error.to_string())
                 })
                 .await;
                 match loaded {
@@ -1348,6 +1479,91 @@ impl AppState {
         });
     }
 
+    /// Ensures a recording row is never left in a non-terminal processing state
+    /// (`pending`, `converting`, `transcribing`) after its background task exits.
+    fn finish_transcription_watcher(
+        &self,
+        id: Uuid,
+        label: &str,
+        result: Result<Result<String, String>, String>,
+    ) {
+        let (cancelled, reason) = match result {
+            Ok(Ok(_)) => (
+                false,
+                "Transcription ended without saving a result. Tap Retry to try again.".to_string(),
+            ),
+            Ok(Err(error)) => {
+                if error == "transcription cancelled" {
+                    (true, String::new())
+                } else {
+                    (false, error)
+                }
+            }
+            Err(error) => {
+                if error == "task was cancelled" {
+                    (true, String::new())
+                } else {
+                    eprintln!("{label} task failed: {error}");
+                    (false, error)
+                }
+            }
+        };
+        let updated = match self.history.lock() {
+            Ok(mut history) => match history.get(id) {
+                Ok(Some(mut row)) => {
+                    if matches!(
+                        row.status,
+                        RecordingStatus::Pending
+                            | RecordingStatus::Converting
+                            | RecordingStatus::Transcribing
+                    ) {
+                        if cancelled {
+                            row.status = RecordingStatus::Cancelled;
+                            row.progress = 0.0;
+                        } else {
+                            row.status = RecordingStatus::Failed;
+                            row.progress = 1.0;
+                            row.transcription = reason.clone();
+                        }
+                        row.refresh_display();
+                        if let Err(error) = history.insert(&row) {
+                            eprintln!("failed to finalize abandoned transcription {id}: {error}");
+                            None
+                        } else {
+                            Some(row)
+                        }
+                    } else {
+                        None
+                    }
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    eprintln!("failed to inspect transcription row {id} after exit: {error}");
+                    None
+                }
+            },
+            Err(error) => {
+                eprintln!("history lock poisoned while finalizing transcription {id}: {error}");
+                None
+            }
+        };
+        if let Some(row) = updated {
+            let visible_id = id.to_string();
+            let _ = self.emit_recording_added(&row);
+            if cancelled {
+                let _ = self.emit_transcription_progress(&visible_id, 0.0, "cancelled");
+                let _ = self.emit_transcription_completed(&visible_id, "", None::<String>);
+            } else {
+                let _ = self.emit_transcription_progress(&visible_id, 1.0, "failed");
+                let _ = self.emit_transcription_completed(
+                    &visible_id,
+                    row.transcription.clone(),
+                    Some(row.language.clone()),
+                );
+            }
+        }
+    }
+
     /// Runs the full transcription flow for a completed recording: update
     /// history to `Transcribing`, run the transcription engine, update
     /// history with the result, emit completion events, and optionally paste.
@@ -1359,6 +1575,7 @@ impl AppState {
         allow_auto_paste: bool,
     ) -> Result<String, String> {
         let _keep_awake = KeepAwake::begin("UltraVox transcription");
+        let _phonon_lease = self.begin_phonon_use();
         #[cfg(target_os = "macos")]
         let _indicator_guard = NativeIndicatorGuard;
         #[cfg(target_os = "macos")]
@@ -1465,7 +1682,7 @@ impl AppState {
             if !english {
                 return transcribe_with_whisper(&model_path, audio_path, &whisper_options, &recording_id_for_task);
             }
-            let result = ultravox_core::phonon::transcribe_file(
+            let result = crate::speech_worker::transcribe_file(
                 &models_dir_for_phonon,
                 audio_path,
                 Some(&recording_id_for_task),
@@ -1804,6 +2021,38 @@ mod tests {
             result.unwrap_err() == "task was cancelled",
             "expected the task to be cancelled, not panic"
         );
+    }
+}
+
+#[cfg(test)]
+mod phonon_idle_unload_tests {
+    use super::*;
+
+    #[test]
+    fn unloads_after_last_lease_drops() {
+        let state = PhononIdleState::for_test(40);
+        let lease_a = state.acquire();
+        let lease_b = lease_a.clone();
+        drop(lease_a);
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(state.unload_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+        drop(lease_b);
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(state.unload_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn reacquire_cancels_pending_idle_unload() {
+        let state = PhononIdleState::for_test(80);
+        let lease_a = state.acquire();
+        drop(lease_a);
+        std::thread::sleep(Duration::from_millis(30));
+        let lease_b = state.acquire();
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(state.unload_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+        drop(lease_b);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(state.unload_count.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
 

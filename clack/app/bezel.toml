@@ -2,11 +2,11 @@
 
 [app]
 name = "UltraVox"
-version = "0.15.3"
+version = "0.15.4"
 web = "apps/desktop/dist"
-# With the bundle id this is where the page's saved settings are. The single instance: early() in src/lib.clack
-# on the Mac, elsewhere Bezel's, which tools/build.py adds here.
-origin = "tauri://localhost"
+# Bezel's own app origin (all saved settings and history live in SQLite/TOML on disk, not web storage).
+# The single instance: early() in src/lib.clack on the Mac, elsewhere Bezel's, which tools/build.py adds here.
+origin = "bezel://ultravox"
 
 [window]
 title = "UltraVox"
@@ -18,7 +18,7 @@ center = true
 resizable = true
 transparent = true
 title_bar = "overlay"
-traffic_light_position = [14, 25]
+traffic_light_position = [14, 29]
 file_drops = true
 
 [security]

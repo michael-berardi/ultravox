@@ -435,6 +435,26 @@ impl RecordingHistory {
             .map_err(HistoryError::from)
     }
 
+    /// Marks any non-terminal rows left behind by a previous process (`pending`,
+    /// `converting`, `transcribing`) as `failed` so startup never displays a
+    /// permanently stuck transcribing state while preserving Retry.
+    pub fn recover_interrupted(&mut self) -> Result<usize, HistoryError> {
+        let interrupted = self.pending()?;
+        let count = interrupted.len();
+        for mut row in interrupted {
+            row.status = RecordingStatus::Failed;
+            row.progress = 1.0;
+            if row.transcription.trim().is_empty() {
+                row.transcription =
+                    "Transcription was interrupted before it finished. Tap Retry to try again."
+                        .to_string();
+            }
+            row.refresh_display();
+            self.insert(&row)?;
+        }
+        Ok(count)
+    }
+
     fn map_row(&self, row: &rusqlite::Row) -> Result<RecordingRow, rusqlite::Error> {
         Ok(RecordingRow {
             id: Uuid::parse_str(&row.get::<_, String>(0)?).map_err(|e| {
@@ -694,5 +714,52 @@ mod tests {
         assert_eq!(history.list_all().unwrap().len(), 2);
         assert_eq!(history.delete_all().unwrap(), 2);
         assert!(history.list_all().unwrap().is_empty());
+    }
+
+    #[test]
+    fn recover_interrupted_marks_in_progress_rows_failed_and_preserves_terminal_rows() {
+        let mut history = in_memory_history();
+
+        let mut pending = sample_row();
+        pending.status = RecordingStatus::Pending;
+        pending.transcription.clear();
+        history.insert(&pending).unwrap();
+
+        let mut converting = sample_row();
+        converting.status = RecordingStatus::Converting;
+        converting.transcription.clear();
+        history.insert(&converting).unwrap();
+
+        let mut transcribing = sample_row();
+        transcribing.status = RecordingStatus::Transcribing;
+        transcribing.progress = 0.1;
+        transcribing.transcription.clear();
+        history.insert(&transcribing).unwrap();
+
+        let mut completed = sample_row();
+        completed.status = RecordingStatus::Completed;
+        completed.transcription = "Done".to_string();
+        history.insert(&completed).unwrap();
+
+        let mut cancelled = sample_row();
+        cancelled.status = RecordingStatus::Cancelled;
+        history.insert(&cancelled).unwrap();
+
+        assert_eq!(history.recover_interrupted().unwrap(), 3);
+        assert!(history.pending().unwrap().is_empty());
+        assert_eq!(history.recover_interrupted().unwrap(), 0);
+
+        for id in [pending.id, converting.id, transcribing.id] {
+            let row = history.get(id).unwrap().unwrap();
+            assert_eq!(row.status, RecordingStatus::Failed);
+            assert!(row.transcription.contains("interrupted"));
+            assert!(row.preview.contains("Retry"));
+        }
+        assert_eq!(history.get(completed.id).unwrap().unwrap().status, RecordingStatus::Completed);
+        assert_eq!(history.get(cancelled.id).unwrap().unwrap().status, RecordingStatus::Cancelled);
+
+        // Recovered rows can still be retried.
+        history.retry(transcribing.id).unwrap();
+        assert_eq!(history.get(transcribing.id).unwrap().unwrap().status, RecordingStatus::Pending);
     }
 }

@@ -1,10 +1,31 @@
 #!/bin/sh
 # Builds and runs the tests of the native layer on macOS, Linux and Windows. No microphone is opened.
 # SANITIZE=address,undefined or thread: a checking build. SYSTEM=windows CC=x86_64-w64-mingw32-gcc: build for Windows elsewhere;
-# WHISPER=<folder of ../libwhisper/build.sh>: also those of whisper.c. RUN=wine runs the programs, and without RUN they stay in OUT.
+# WHISPER=<folder of ../libwhisper/build.sh>: also those of whisper.c. COMPILE_ONLY=1 builds and runs nothing; the programs stay in OUT.
+# RUN=<program> runs the tests with it (RUN=wine), RUN= runs nothing. Without RUN, Windows programs built on macOS or Linux run in
+# PicoSoft where it is installed. SYSTEM=Linux on another system builds and tests in a Linux container: LINUX_RUNNER=linack or docker
+# (linack where installed), LINUX_PLATFORM (default linux/amd64, as shipped), LINUX_IMAGE (default debian:trixie-slim; gcc and PulseAudio are installed in it when missing).
 set -eu
 cd "$(dirname "$0")/.."
 system=${SYSTEM:-$(uname -s)}
+if [ "$system" = Linux ] && [ "$(uname -s)" != Linux ]; then
+    runner=${LINUX_RUNNER:-}
+    if [ -z "$runner" ]; then if command -v linack >/dev/null; then runner=linack; else runner=docker; fi; fi
+    case $runner in linack|docker) ;; *) echo "LINUX_RUNNER is linack or docker, not $runner" >&2; exit 2 ;; esac
+    command -v "$runner" >/dev/null || { echo "tests for Linux need $runner, which is not installed" >&2; exit 2; }
+    if [ -n "${CC:-}${RUN:-}" ]; then echo "CC and RUN do not reach the Linux container; use LINUX_IMAGE" >&2; exit 2; fi
+    repo=$(cd .. && pwd)
+    set -- --rm --platform "${LINUX_PLATFORM:-linux/amd64}" -v "$repo:$repo:ro" -w "$repo/native" -e "SANITIZE=${SANITIZE:-}" -e "COMPILE_ONLY=${COMPILE_ONLY:-}"
+    if [ -n "${OUT:-}" ]; then mkdir -p "$OUT"; o=$(cd "$OUT" && pwd); set -- "$@" -v "$o:$o" -e "OUT=$o"; fi
+    if [ -n "${WHISPER:-}" ]; then w=$(cd "$WHISPER" && pwd); set -- "$@" -v "$w:$w:ro" -e "WHISPER=$w"; fi
+    if [ "$runner" = linack ]; then set -- "$@" --memory "${LINUX_MEMORY:-6G}"; fi
+    exec "$runner" run "$@" "${LINUX_IMAGE:-debian:trixie-slim}" sh -ec '
+        if ! command -v cc >/dev/null || ! command -v pulseaudio >/dev/null || ! command -v pactl >/dev/null; then
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gcc libc6-dev pulseaudio pulseaudio-utils >/dev/null
+        fi
+        exec sh tests/run.sh'
+fi
 if [ -n "${OUT:-}" ]; then out=$OUT; mkdir -p "$out"; else out=$(mktemp -d); trap 'rm -rf "$out"' EXIT; fi
 flags="-O2 -g -Wall -Wextra -Werror -Iinclude -Ivendor/libogg/include -Ivendor/libvorbis/include -Ivendor/libvorbis/lib -Ivendor/nestegg/include"
 speech="c/pcm.c c/decode.c c/ogg.c c/mkv.c c/vorbis.c c/mel.c c/recorder.c"
@@ -63,7 +84,16 @@ if [ -n "${WHISPER:-}" ]; then
     $CC $flags -o "$out/whisper$exe" tests/test_whisper.c "$out/whisper.c.o" "$out/phonon.c.o" $objects "$WHISPER/libwhisper.a" -lstdc++ $libs
     tests="$tests whisper"
 fi
-if [ "$system" = windows ] && [ -z "${RUN:-}" ]; then exit; fi
+compile_only() { echo "compiled, not run ($1): $tests"; exit; }
+if [ -n "${COMPILE_ONLY:-}" ]; then compile_only "COMPILE_ONLY"; fi
+if [ "$system" = windows ]; then
+    case $(uname -s) in
+    MINGW*|MSYS*) if [ -n "${RUN+set}" ] && [ -z "$RUN" ]; then compile_only "RUN is empty"; fi ;;
+    *)
+        if [ -z "${RUN+set}" ] && command -v picosoft >/dev/null; then RUN="picosoft run --lf"; fi
+        if [ -z "${RUN:-}" ]; then compile_only "no RUN and no PicoSoft"; fi ;;
+    esac
+fi
 failed=0
-for t in $tests; do ${RUN:-} "$out/$t$exe" || failed=1; done
+for t in $tests; do ${RUN:-} "$out/$t$exe" || { echo "$t: failed with $?" >&2; failed=1; }; done
 exit $failed

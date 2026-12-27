@@ -5,12 +5,13 @@ Without a name both are made. Scripts/package-all.sh runs this after the Mac's f
 UltraVox-linux-x86_64.AppImage and UltraVox-windows-x86_64-setup.exe, each also under the names UltraVox-Light and UltraVox-Pro,
 which old versions ask for, and each with its .sha256.
 
-The Linux app is compiled for x86-64 in Docker on arm64, in clack/tools/linux/Dockerfile, with Clack and Bezel made there from the
+The Linux app is compiled for x86-64 in a Linack or Docker container on arm64, in clack/tools/linux/Dockerfile, with Clack and Bezel made there from the
 commits that are checked out. The Windows app is built here with MinGW-w64 and NSIS (brew install mingw-w64 makensis).
 
 OUTPUT_DIR       where the files go (default release/)
 BEZEL_SOURCE     Bezel's checkout (default ~/dev/bezel)
 CLACK_SOURCE     Clack's checkout, with build/clack in it (default ~/dev/clack)
+LINUX_RUNNER     linack or docker (default linack where installed, else docker)
 DOCKER_CONTEXT   the Docker to use, as for docker itself
 """
 import hashlib, os, pathlib, shutil, subprocess, sys
@@ -30,6 +31,19 @@ def stop(why):
 def run(*command, **more):
     if subprocess.run([str(c) for c in command], **more).returncode:
         stop(f"`{pathlib.Path(str(command[0])).name} {command[1]}` failed")
+
+
+def runner():
+    name = os.environ.get("LINUX_RUNNER") or ("linack" if shutil.which("linack") else "docker")
+    if name not in ("linack", "docker"):
+        stop(f"LINUX_RUNNER is linack or docker, not {name}")
+    if not shutil.which(name):
+        stop(f"the Linux build needs {name}, which is not installed")
+    return name
+
+
+def memory():
+    return ("--memory", "6G") if runner() == "linack" else ()
 
 
 def source(name, default):
@@ -63,14 +77,15 @@ def linux_tools(clack, bezel):
 
 
 def container(image, tools, work, script):
-    run("docker", "run", "--rm", "--platform", PLATFORM, "--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp", "-e", "NUM_JOBS",
+    jobs = ("-e", f"NUM_JOBS={os.environ['NUM_JOBS']}") if os.environ.get("NUM_JOBS") else ()
+    run(runner(), "run", *memory(), "--rm", "--platform", PLATFORM, "--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp", *jobs,
         "-e", f"CLACK={tools}/clack/build/clack", "-e", f"BEZEL_SOURCE={tools}/bezel", "-v", f"{tools}:{tools}", "-v", f"{REPO}:{REPO}", "-w", work, image,
         "bash", "-ec", script)
 
 
 def linux(made):
-    run("docker", "build", "--platform", PLATFORM, "--target", "tools", "-t", f"{IMAGE}-tools", HERE / "linux")
-    run("docker", "build", "--platform", PLATFORM, "-t", IMAGE, HERE / "linux")
+    run(runner(), "build", *memory(), "--platform", PLATFORM, "--target", "tools", "-t", f"{IMAGE}-tools", HERE / "linux")
+    run(runner(), "build", *memory(), "--platform", PLATFORM, "-t", IMAGE, HERE / "linux")
     tools = linux_tools(source("CLACK_SOURCE", "~/dev/clack"), source("BEZEL_SOURCE", "~/dev/bezel"))
     container(IMAGE, tools, REPO, f"python3.11 -I clack/tools/native.py && python3.11 -I clack/tools/build.py --release -o '{made}'")
 

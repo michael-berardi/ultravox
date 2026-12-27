@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.15.4 (2026-12-27)
+
+- Built with Clack 0.10.4 and Bezel 0.7.3.
+- Phonon-2 now runs in a transient `--speech-worker` child process that exits after 10 seconds idle, keeping the main UltraVox process around 35 MB RAM and returning 100% of model memory to the OS between transcriptions.
+- Switched UltraVox's Bezel app origin to `bezel://ultravox`.
+- Fixed UltraVox getting stuck in the "Transcribing" state when nothing is being transcribed: interrupted rows from a previous session are recovered to Failed (preserving Retry) on startup, background transcription watchers finalize abandoned or failed tasks, `get_app_status` reports real active transcription state, and deleting recordings clears active processing rows immediately.
+- macOS: aligned the traffic-light window buttons vertically with the title bar header line.
+
 ## 0.15.3 (2026-12-26)
 
 - Built with Clack 0.10.2 and Bezel 0.7.3.
