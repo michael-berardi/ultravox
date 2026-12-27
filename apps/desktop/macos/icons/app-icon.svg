@@ -1,39 +1,49 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-label="UltraVox app icon">
   <defs>
-    <linearGradient id="shell" x1="180" y1="120" x2="844" y2="916" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#11131A"/>
-      <stop offset="0.46" stop-color="#050609"/>
-      <stop offset="1" stop-color="#010102"/>
-    </linearGradient>
-    <linearGradient id="signal" x1="292" y1="280" x2="724" y2="742" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#7CEAFF"/>
-      <stop offset="0.52" stop-color="#8EB7FF"/>
-      <stop offset="1" stop-color="#B794FF"/>
-    </linearGradient>
-    <radialGradient id="cyanGlow" cx="0" cy="0" r="1" gradientTransform="translate(320 300) rotate(42) scale(510)">
-      <stop stop-color="#53DBFF" stop-opacity="0.2"/>
-      <stop offset="1" stop-color="#53DBFF" stop-opacity="0"/>
+    <radialGradient id="shell" cx="50%" cy="46%" r="54%">
+      <stop offset="0%" stop-color="#070507"/>
+      <stop offset="65%" stop-color="#0d0b0e"/>
+      <stop offset="100%" stop-color="#0f0e11"/>
     </radialGradient>
-    <radialGradient id="violetGlow" cx="0" cy="0" r="1" gradientTransform="translate(760 760) rotate(-138) scale(460)">
-      <stop stop-color="#9C6DFF" stop-opacity="0.18"/>
-      <stop offset="1" stop-color="#9C6DFF" stop-opacity="0"/>
+    <radialGradient id="phosphorPool" cx="50%" cy="46%" r="42%">
+      <stop offset="0%" stop-color="#ff281a" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#ff281a" stop-opacity="0"/>
     </radialGradient>
+    <linearGradient id="rim" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e14438" stop-opacity="0.88"/>
+      <stop offset="100%" stop-color="#4e2a2c" stop-opacity="0.65"/>
+    </linearGradient>
+    <linearGradient id="wave" x1="512" y1="268" x2="512" y2="622" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ff4a30"/>
+      <stop offset="50%" stop-color="#ff281a"/>
+      <stop offset="100%" stop-color="#b8100d"/>
+    </linearGradient>
+    <linearGradient id="cradle" x1="512" y1="512" x2="512" y2="780" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ba1a14"/>
+      <stop offset="100%" stop-color="#600a09"/>
+    </linearGradient>
     <filter id="markGlow" x="-30%" y="-30%" width="160%" height="160%">
       <feGaussianBlur stdDeviation="16" result="blur"/>
       <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
     </filter>
   </defs>
-  <rect x="56" y="56" width="912" height="912" rx="214" fill="url(#shell)"/>
-  <rect x="57" y="57" width="910" height="910" rx="213" fill="url(#cyanGlow)"/>
-  <rect x="57" y="57" width="910" height="910" rx="213" fill="url(#violetGlow)"/>
-  <rect x="69" y="69" width="886" height="886" rx="201" fill="none" stroke="#FFFFFF" stroke-opacity="0.1" stroke-width="2"/>
-  <g fill="none" stroke="url(#signal)" stroke-width="62" stroke-linecap="round" filter="url(#markGlow)">
-    <path d="M312 420V520"/>
-    <path d="M412 340V600"/>
-    <path d="M512 270V650"/>
-    <path d="M612 360V580"/>
-    <path d="M712 430V520"/>
+  <rect x="100" y="100" width="824" height="824" rx="192" fill="url(#shell)"/>
+  <rect x="100" y="100" width="824" height="824" rx="192" fill="url(#phosphorPool)"/>
+  <rect x="104" y="104" width="816" height="816" rx="188" fill="none" stroke="url(#rim)" stroke-width="6"/>
+  <path d="M294 512a218 218 0 0 0 436 0" fill="none" stroke="url(#cradle)" stroke-width="44" stroke-linecap="round"/>
+  <path d="M512 730v50M418 780h188" fill="none" stroke="url(#cradle)" stroke-width="44" stroke-linecap="round"/>
+  <g fill="none" stroke="url(#wave)" stroke-width="48" stroke-linecap="round" filter="url(#markGlow)">
+    <path d="M364 388V476"/>
+    <path d="M438 324V554"/>
+    <path d="M512 268V622"/>
+    <path d="M586 324V554"/>
+    <path d="M660 388V476"/>
   </g>
-  <path d="M264 560c0 150 102 236 248 236s248-86 248-236" fill="none" stroke="#F8FAFF" stroke-width="54" stroke-linecap="round"/>
-  <path d="M512 796v70M406 866h212" fill="none" stroke="#F8FAFF" stroke-width="54" stroke-linecap="round"/>
+  <g fill="none" stroke="#ffa582" stroke-opacity="0.45" stroke-width="10" stroke-linecap="round">
+    <path d="M364 396V468"/>
+    <path d="M438 334V544"/>
+    <path d="M512 280V610"/>
+    <path d="M586 334V544"/>
+    <path d="M660 396V468"/>
+  </g>
 </svg>

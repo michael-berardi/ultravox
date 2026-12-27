@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.15.5 (2026-12-27)
+
+- Updated the UltraVox app icon across macOS, Linux, and Windows to the new red-phosphor Pareto Cybernetics icon (keeping the macOS menu-bar template icon monochrome).
+
 ## 0.15.4 (2026-12-27)
 
 - Built with Clack 0.10.4 and Bezel 0.7.3.
