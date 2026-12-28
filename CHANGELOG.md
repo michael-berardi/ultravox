@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.15.6 (2026-12-27)
+
+- Fixed custom dictionary fuzzy matching so versioned terms no longer corrupt other versions (for example `Model 5.5` no longer rewrites `Model 5.6` to `Model 5.5.6`), and prevented trailing plural stripping and cross-word fuzzy merging (`build plans`, `WidgetBot is`).
+- Fixed spaced decimal dots produced by speech recognition (`5 .6` -> `5.6`), including when the custom dictionary is empty, and aligned decimal/hyphenated token handling in fuzzy matching.
+- Added ASCII first-character and Unicode-safe length fast paths to dictionary replacement.
+
 ## 0.15.5 (2026-12-27)
 
 - Updated the UltraVox app icon across macOS, Linux, and Windows to the new red-phosphor Pareto Cybernetics icon (keeping the macOS menu-bar template icon monochrome).

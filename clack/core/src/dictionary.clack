@@ -49,6 +49,7 @@ struct Replacement {
 struct FuzzyTerm {
     canonical: String,
     normalized: String,
+    char_len: usize,
     word_count: usize,
     distinctive: bool,
 }
@@ -203,13 +204,9 @@ impl CustomDictionary {
                 fuzzy.push(FuzzyTerm {
                     canonical: entry.canonical.clone(),
                     distinctive: fuzzy_is_distinctive(&entry.canonical, &normalized),
+                    char_len: normalized.chars().count(),
                     normalized,
-                    word_count: entry
-                        .canonical
-                        .split_whitespace()
-                        .filter(|word| !word.is_empty())
-                        .count()
-                        .max(1),
+                    word_count: normalized_word_count(&entry.canonical).max(1),
                 });
             }
         }
@@ -258,37 +255,53 @@ impl CustomDictionary {
     /// to canonical custom terms. Matches must occupy complete word boundaries;
     /// punctuation outside a match is copied unchanged.
     pub fn apply(&self, text: &str) -> String {
-        if text.is_empty() || self.entries.is_empty() {
-            return text.to_string();
+        if text.is_empty() {
+            return String::new();
         }
 
+        let collapsed = text.contains(" .").then(|| collapse_spaced_decimal_dots(text));
+        let text = collapsed.as_deref().unwrap_or(text);
+        if self.entries.is_empty() {
+            return text.to_string();
+        }
         let mut output = String::with_capacity(text.len());
         let mut cursor = 0;
         while cursor < text.len() {
             let mut best: Option<(usize, &str, bool, usize)> = None;
             if is_start_boundary(text, cursor) {
+                let cur_first = text[cursor..].chars().next();
                 for replacement in &self.exact {
+                    if let (Some(c), Some(s)) = (cur_first, replacement.source.chars().next()) {
+                        if c.is_ascii() && s.is_ascii() && !c.eq_ignore_ascii_case(&s) {
+                            continue;
+                        }
+                    }
                     if let Some(end) = exact_match_end(text, cursor, &replacement.source) {
                         choose_match(&mut best, end, &replacement.canonical, true, 0, cursor);
                     }
                 }
 
                 for (end, normalized) in fuzzy_candidates(text, cursor, 3) {
+                    let cand_first = normalized.chars().next();
+                    let cand_char_len = normalized.chars().count();
+                    let candidate_word_count = normalized_word_count(&text[cursor..end]);
                     for term in &self.fuzzy {
-                        let candidate_word_count = normalized_word_count(&text[cursor..end]);
-                        if candidate_word_count > term.word_count + 1 {
+                        if cand_char_len.abs_diff(term.char_len) > 1 {
                             continue;
                         }
-                        if term.normalized.len() < 7
-                            && candidate_word_count > term.word_count
-                            && normalized != term.normalized
-                        {
+                        if cand_first != term.normalized.chars().next() {
+                            continue;
+                        }
+                        if candidate_word_count > term.word_count + 1 {
                             continue;
                         }
                         if let Some(distance) =
                             conservative_fuzzy_distance(&normalized, &term.normalized)
                                 .filter(|distance| *distance == 0 || term.distinctive)
                         {
+                            if distance > 0 && candidate_word_count > term.word_count {
+                                continue;
+                            }
                             choose_match(&mut best, end, &term.canonical, false, distance, cursor);
                         }
                     }
@@ -358,6 +371,35 @@ fn fuzzy_is_distinctive(canonical: &str, normalized: &str) -> bool {
     has_internal_uppercase || has_digit || has_multiple_words || has_distinctive_ending
 }
 
+fn same_digit_sequence(left: &str, right: &str) -> bool {
+    left.chars()
+        .filter(|character| character.is_numeric())
+        .eq(right.chars().filter(|character| character.is_numeric()))
+}
+
+fn collapse_spaced_decimal_dots(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut output = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 3 < bytes.len()
+            && bytes[i].is_ascii_digit()
+            && bytes[i + 1] == b' '
+            && bytes[i + 2] == b'.'
+            && bytes[i + 3].is_ascii_digit()
+        {
+            output.push(bytes[i] as char);
+            output.push('.');
+            i += 3;
+        } else {
+            let character = text[i..].chars().next().expect("index is in bounds");
+            output.push(character);
+            i += character.len_utf8();
+        }
+    }
+    output
+}
+
 fn conservative_fuzzy_distance(candidate: &str, canonical: &str) -> Option<usize> {
     if candidate == canonical {
         return Some(0);
@@ -365,6 +407,15 @@ fn conservative_fuzzy_distance(candidate: &str, canonical: &str) -> Option<usize
     if candidate.is_empty()
         || canonical.is_empty()
         || candidate.chars().next() != canonical.chars().next()
+    {
+        return None;
+    }
+    if !same_digit_sequence(candidate, canonical) {
+        return None;
+    }
+    if candidate.len() == canonical.len() + 1
+        && candidate.starts_with(canonical)
+        && candidate.ends_with('s')
     {
         return None;
     }
@@ -448,7 +499,14 @@ fn fuzzy_candidates(text: &str, start: usize, max_words: usize) -> Vec<(usize, S
         }
         while index < text.len() {
             let character = text[index..].chars().next().expect("index is in bounds");
-            if !character.is_alphanumeric() {
+            let is_decimal_dot = character == '.'
+                && index > 0
+                && text.as_bytes()[index - 1].is_ascii_digit()
+                && text
+                    .as_bytes()
+                    .get(index + 1)
+                    .is_some_and(|byte| byte.is_ascii_digit());
+            if !character.is_alphanumeric() && !is_decimal_dot {
                 break;
             }
             index += character.len_utf8();
@@ -473,10 +531,24 @@ fn fuzzy_candidates(text: &str, start: usize, max_words: usize) -> Vec<(usize, S
 }
 
 fn normalized_word_count(value: &str) -> usize {
-    value
-        .split(|character: char| !character.is_alphanumeric())
-        .filter(|part| !part.is_empty())
-        .count()
+    let mut words = 0usize;
+    let mut in_word = false;
+    let bytes = value.as_bytes();
+    for (index, character) in value.char_indices() {
+        let is_decimal_dot = character == '.'
+            && index > 0
+            && bytes[index - 1].is_ascii_digit()
+            && bytes.get(index + 1).is_some_and(|byte| byte.is_ascii_digit());
+        if character.is_alphanumeric() || is_decimal_dot {
+            if !in_word {
+                words += 1;
+                in_word = true;
+            }
+        } else {
+            in_word = false;
+        }
+    }
+    words
 }
 
 fn choose_match<'a>(
@@ -592,6 +664,31 @@ mod tests {
             CustomDictionary::parse(&source),
             Err(DictionaryError::TooManyEntries)
         ));
+    }
+
+    #[test]
+    fn fuzzy_matching_preserves_version_numbers_and_plurals() {
+        let empty = CustomDictionary::parse("").unwrap();
+        assert_eq!(empty.apply("version 5 .6 and 3 .9 .6"), "version 5.6 and 3.9.6");
+        assert_eq!(empty.apply(""), "");
+        let dictionary = CustomDictionary::parse(
+            "Model 5.5\nEngine 5.2\nSwift 1.5\nAlpha-6.3\nSeries 1\nBuild plan\nCore sub\n",
+        )
+        .unwrap();
+        assert_eq!(dictionary.apply("Model5 .6"), "Model5.6");
+        assert_eq!(dictionary.apply("Model 5.6 and Model 5"), "Model 5.6 and Model 5");
+        assert_eq!(dictionary.apply("Engine 5.3 and Engine 5"), "Engine 5.3 and Engine 5");
+        assert_eq!(dictionary.apply("Swift 1.6 and Swift 1"), "Swift 1.6 and Swift 1");
+        assert_eq!(dictionary.apply("Alpha6 .4 and Alpha-6.3"), "Alpha6.4 and Alpha-6.3");
+        assert_eq!(dictionary.apply("Series 3 and Series 4"), "Series 3 and Series 4");
+        assert_eq!(dictionary.apply("Build plans and Core subs"), "Build plans and Core subs");
+        assert_eq!(dictionary.apply("Engin 5.2 and Model5 .5"), "Engine 5.2 and Model 5.5");
+        assert_eq!(dictionary.apply("in1 .5 seconds, version 3 .9 .6"), "in1.5 seconds, version 3.9.6");
+        let bots = CustomDictionary::parse("WidgetBot\nWidgetBots = widget bots\n").unwrap();
+        assert_eq!(bots.apply("WidgetBot is not working; widget bots are fine."), "WidgetBot is not working; WidgetBots are fine.");
+        let extra = CustomDictionary::parse("CaféXyz\nViệtNam\nProto-Core\n").unwrap();
+        assert_eq!(extra.apply("CafXyz and VietNam and Prot-Core"), "CaféXyz and ViệtNam and Proto-Core");
+        assert_eq!(extra.apply("café 5.2 and 日本語3 .5"), "café 5.2 and 日本語3.5");
     }
 
     #[test]
