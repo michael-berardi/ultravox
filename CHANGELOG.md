@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.15.7 (2026-12-28)
+
+- Rebuilt with Clack 0.10.7 and Bezel 0.7.4.
+
 ## 0.15.6 (2026-12-27)
 
 - Fixed custom dictionary fuzzy matching so versioned terms no longer corrupt other versions (for example `Model 5.5` no longer rewrites `Model 5.6` to `Model 5.5.6`), and prevented trailing plural stripping and cross-word fuzzy merging (`build plans`, `WidgetBot is`).
