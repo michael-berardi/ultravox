@@ -385,6 +385,7 @@ pub fn early() -> i64 {
     if speech_worker::is_worker_invocation(&args) {
         return speech_worker::run_worker(&args);
     }
+    speech_worker::record_launch_executable();
     #[cfg(target_os = "macos")]
     {
         if skips_instance_lock(&args) || desktop::identifier() == "" || acquire_instance_lock() {

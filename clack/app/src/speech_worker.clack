@@ -23,6 +23,104 @@ const LIB_DIR_FLAG: &str = "--lib-dir";
 
 static LIBRARY_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 static WORKER: OnceLock<Mutex<Option<Arc<WorkerClient>>>> = OnceLock::new();
+static LAUNCH_EXE: OnceLock<Option<LaunchExecutable>> = OnceLock::new();
+
+pub const EXECUTABLE_REPLACED_MESSAGE: &str =
+    "UltraVox was updated while running. Restart UltraVox to continue recording and transcribing.";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LaunchExecutable {
+    path: PathBuf,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn capture_launch_executable() -> Option<LaunchExecutable> {
+    let path = std::env::current_exe().ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(&path).ok()?;
+        Some(LaunchExecutable {
+            path,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(LaunchExecutable { path })
+    }
+}
+
+/// Captures the executable path and inode at startup so later in-place app
+/// bundle replacements can be detected immediately.
+pub fn record_launch_executable() {
+    let _ = LAUNCH_EXE.get_or_init(capture_launch_executable);
+}
+
+#[cfg(unix)]
+fn check_executable_state(
+    launch: Option<&LaunchExecutable>,
+    current_exe: Option<&Path>,
+) -> Option<String> {
+    let replaced = || Some(EXECUTABLE_REPLACED_MESSAGE.to_string());
+    if let Some(current) = current_exe {
+        let raw = current.to_string_lossy();
+        if raw.ends_with(" (deleted)") || !current.exists() {
+            return replaced();
+        }
+    }
+    if let Some(launch) = launch {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(meta) = std::fs::metadata(&launch.path) else {
+            return replaced();
+        };
+        if meta.dev() != launch.dev || meta.ino() != launch.ino {
+            return replaced();
+        }
+        if let Some(current) = current_exe {
+            if current != launch.path {
+                return replaced();
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(unix))]
+fn check_executable_state(
+    launch: Option<&LaunchExecutable>,
+    current_exe: Option<&Path>,
+) -> Option<String> {
+    let replaced = || Some(EXECUTABLE_REPLACED_MESSAGE.to_string());
+    if let Some(current) = current_exe {
+        if !current.exists() {
+            return replaced();
+        }
+    }
+    if let Some(launch) = launch {
+        if !launch.path.exists() {
+            return replaced();
+        }
+        if let Some(current) = current_exe {
+            if current != launch.path {
+                return replaced();
+            }
+        }
+    }
+    None
+}
+
+/// Returns an actionable restart error when the running UltraVox binary has
+/// been moved, deleted, or replaced on disk since launch.
+pub fn executable_replaced_reason() -> Option<String> {
+    let launch = LAUNCH_EXE.get_or_init(capture_launch_executable).as_ref();
+    let current = std::env::current_exe().ok();
+    check_executable_state(launch, current.as_deref())
+}
 
 pub fn is_worker_invocation(args: &[String]) -> bool {
     args.iter().skip(1).any(|a| a == WORKER_FLAG)
@@ -238,6 +336,9 @@ struct WorkerClient {
 
 impl WorkerClient {
     fn spawn() -> Result<Arc<Self>, PhononError> {
+        if let Some(reason) = executable_replaced_reason() {
+            return Err(PhononError::Native(reason));
+        }
         let exe = std::env::current_exe()
             .map_err(|e| PhononError::Native(format!("resolve speech worker binary: {e}")))?;
         let mut cmd = Command::new(exe);
@@ -531,5 +632,59 @@ mod tests {
             let decoded = decode_error(kind, msg);
             assert_eq!(format!("{err}"), format!("{decoded}"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_state_detects_replacement_and_deletion() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ultravox");
+        std::fs::write(&path, b"v1").unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        let launch = LaunchExecutable {
+            path: path.clone(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        };
+
+        // Unchanged binary passes.
+        assert_eq!(check_executable_state(Some(&launch), Some(&path)), None);
+
+        // Deleted suffix or missing current_exe fails closed.
+        let deleted = PathBuf::from(format!("{} (deleted)", path.display()));
+        assert_eq!(
+            check_executable_state(Some(&launch), Some(&deleted)),
+            Some(EXECUTABLE_REPLACED_MESSAGE.to_string())
+        );
+        let missing = dir.path().join("gone");
+        assert_eq!(
+            check_executable_state(Some(&launch), Some(&missing)),
+            Some(EXECUTABLE_REPLACED_MESSAGE.to_string())
+        );
+
+        // Moved current_exe fails even if original path still exists.
+        let moved = dir.path().join(".UltraVox.old");
+        std::fs::write(&moved, b"v1").unwrap();
+        assert_eq!(
+            check_executable_state(Some(&launch), Some(&moved)),
+            Some(EXECUTABLE_REPLACED_MESSAGE.to_string())
+        );
+
+        // Atomic replacement (new inode at same path) fails closed.
+        let replacement = dir.path().join("ultravox.new");
+        std::fs::write(&replacement, b"v2").unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        assert_eq!(
+            check_executable_state(Some(&launch), Some(&path)),
+            Some(EXECUTABLE_REPLACED_MESSAGE.to_string())
+        );
+
+        // Removed binary fails closed.
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            check_executable_state(Some(&launch), Some(&path)),
+            Some(EXECUTABLE_REPLACED_MESSAGE.to_string())
+        );
     }
 }

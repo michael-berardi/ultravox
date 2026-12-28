@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.15.8 (2026-12-28)
+
+- Detect when the running UltraVox app bundle has been replaced, moved, or deleted on disk (for example after an in-place update without restarting). Both recording and the `--speech-worker` transcription helper now fail immediately with a clear restart message instead of returning misleading microphone-mute or missing-binary errors.
+
 ## 0.15.7 (2026-12-28)
 
 - Rebuilt with Clack 0.10.7 and Bezel 0.7.4.

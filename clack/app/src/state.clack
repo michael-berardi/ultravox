@@ -972,6 +972,10 @@ impl AppState {
             }
         }
 
+        if let Some(reason) = crate::speech_worker::executable_replaced_reason() {
+            return Err(reason);
+        }
+
         #[cfg(target_os = "macos")]
         bridge::microphone_recording_readiness().map_err(str::to_string)?;
 
@@ -1055,6 +1059,11 @@ impl AppState {
                         format!("{error}; failed to notify recording stop: {emit_error}")
                     })?;
 
+                if matches!(error, ultravox_core::audio::AudioError::SilentInput) {
+                    if let Some(reason) = crate::speech_worker::executable_replaced_reason() {
+                        return Err(reason);
+                    }
+                }
                 return Err(error.to_string());
             }
         };
