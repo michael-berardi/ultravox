@@ -2,7 +2,7 @@
 
 [app]
 name = "UltraVox"
-version = "0.15.12"
+version = "0.15.13"
 web = "apps/desktop/dist"
 # Bezel's own app origin (all saved settings and history live in SQLite/TOML on disk, not web storage).
 # The single instance: early() in src/lib.clack on the Mac, elsewhere Bezel's, which tools/build.py adds here.
