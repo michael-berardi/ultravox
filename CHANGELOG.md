@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.15.11 (2026-12-29)
+
+- Rebuilt with Bezel 0.7.9 and Clack 0.10.11.
+
+## 0.15.10 (2026-12-28)
+
+- Rebuilt with Bezel 0.7.8 and Clack 0.10.10.
+
 ## 0.15.9 (2026-12-28)
 
 - Rebuilt with Bezel 0.7.7 and Clack 0.10.9.
