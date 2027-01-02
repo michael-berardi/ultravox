@@ -1,6 +1,6 @@
 [package]
 name = "ultravox_core"
-version = "0.15.15"
+version = "0.15.16"
 description = "UltraVox's core: audio, transcription, config, history, model catalog."
 
 [dependencies]

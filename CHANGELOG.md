@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.15.16 (2027-01-02)
+
+- Rebuilt with Clack 0.11.0 and Bezel 0.7.13.
+
 ## 0.15.15 (2027-01-01)
 
 - Rebuilt with Clack 0.10.13 (fixing borrowed-view use-after-free in `splitn`/`rsplitn` and view-returning calls) and Bezel 0.7.13.
