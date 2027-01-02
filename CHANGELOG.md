@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.15.17 (2027-01-02)
+
+- Rebuilt with Clack 0.12.0 and Bezel 0.7.14.
+
 ## 0.15.16 (2027-01-02)
 
 - Rebuilt with Clack 0.11.0 and Bezel 0.7.13.
